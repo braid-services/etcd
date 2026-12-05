@@ -16,10 +16,12 @@ deleted; git keeps it.
 
 ## Status
 
-Phase 0 is done (2026-12-05): the repository is on GitHub, CI passes on
-the empty module, and braid.services serves its path, which
-`GOPROXY=direct go list -m braid.services/etcd@main` resolves. Phase 1,
-the import, is next.
+Phases 0 and 1 are done (2026-12-05). The repository is on GitHub, and
+braid.services serves its path. The import brought v0.17.0's thirteen
+tests of `etcd.go`, which pass against proc v0.1.0 and etcd v3.7.4;
+coverage is 99.4%, the statement left being `alive`'s three-quarters
+check, which only names' tests reached (Phase 3). Phase 2, the safety
+net, is next.
 
 ## Decisions
 
@@ -97,7 +99,10 @@ Done when:
 - Mutation testing, proc's two passes (gremlins v0.7.0 and
   `scripts/mutate.sh`), with `testdata/mutation/equivalent.txt`, and the
   weekly job.
-- The nightly stress run (D7).
+- The nightly stress run (D7). The tests take a free port by closing a
+  listener before etcd binds it, which another process may take
+  meanwhile (`freeURL`): a test that starts etcd tries again, or listens
+  where nothing else can.
 - Coverage at 100%, and CI fails below it.
 
 Done when: every invariant has a guard, both passes leave no unexplained
@@ -123,7 +128,17 @@ in `CHANGES.md` saying how to move.
    again meanwhile, the same incarnation with other metadata, is not
    reported, and `Node.Members` keeps the old metadata; and `list` keys
    members by their record's name, `follow` by their key, so a record
-   whose name is not its key is reported down and up at each list.
+   whose name is not its key is reported down and up at each list. The
+   review of the import found more: `Register` discards `json.Marshal`'s
+   error, which `encoding/json/v2` returns for metadata or an address that
+   is not valid UTF-8, with half a record that it then publishes; a lease
+   `alive` gives up on for its three-quarters check is still live in etcd,
+   with the key under it, yet `keep` stores it as 0, so a withdraw then
+   revokes nothing and the key stays until the TTL; a second withdraw
+   revokes a lease that is gone and fails, which v0.17.0's test asserts;
+   `WithTTL` of zero or less makes the three-quarters check fire at once,
+   so the node registers again every retry interval; and `Register` takes
+   an empty address, which `Resolve` then refuses.
 3. `CHANGES.md` for v0.1.0: how to move from
    `github.com/floatdrop/grpcproc/etcd` v0.17.0, the release that goes
    with grpcproc v0.17.0, from which proc's notes start, and what was
