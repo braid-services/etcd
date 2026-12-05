@@ -16,8 +16,10 @@ deleted; git keeps it.
 
 ## Status
 
-Phase 0 is in progress (2026-12-05): its steps are below, and it is done
-when their check passes.
+Phase 0 is done (2026-12-05): the repository is on GitHub, CI passes on
+the empty module, and braid.services serves its path, which
+`GOPROXY=direct go list -m braid.services/etcd@main` resolves. Phase 1,
+the import, is next.
 
 ## Decisions
 
