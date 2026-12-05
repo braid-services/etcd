@@ -16,12 +16,15 @@ deleted; git keeps it.
 
 ## Status
 
-Phases 0 and 1 are done (2026-12-05). The repository is on GitHub, and
-braid.services serves its path. The import brought v0.17.0's thirteen
-tests of `etcd.go`, which pass against proc v0.1.0 and etcd v3.7.4;
-coverage is 99.4%, the statement left being `alive`'s three-quarters
-check, which only names' tests reached (Phase 3). Phase 2, the safety
-net, is next.
+Phases 0, 1 and 2 are done (2026-12-05). The repository is on GitHub,
+and braid.services serves its path. The import brought v0.17.0's
+thirteen tests of `etcd.go`, which pass against proc v0.1.0 and etcd
+v3.7.4. The safety net: `docs/INVARIANTS.md` maps thirteen invariants
+to their guards, each broken on purpose; coverage is 100% and CI holds
+it there; both mutation passes leave no survivor but seven equivalents,
+listed with their reasons; and the tests, which ran in 27s, run in
+parallel in 7s, each with its etcd, and pass the nightly's stress,
+25 runs on each of 1, 2, 4 and 8 CPUs. Phase 3, the audit, is next.
 
 ## Decisions
 
@@ -137,8 +140,10 @@ in `CHANGES.md` saying how to move.
    revokes nothing and the key stays until the TTL; a second withdraw
    revokes a lease that is gone and fails, which v0.17.0's test asserts;
    `WithTTL` of zero or less makes the three-quarters check fire at once,
-   so the node registers again every retry interval; and `Register` takes
-   an empty address, which `Resolve` then refuses.
+   so the node registers again every retry interval, and one under etcd's
+   minimum, which etcd raises, makes it fire between keepalives, as it
+   counts from the TTL asked for, not the one granted; and `Register`
+   takes an empty address, which `Resolve` then refuses.
 3. `CHANGES.md` for v0.1.0: how to move from
    `github.com/floatdrop/grpcproc/etcd` v0.17.0, the release that goes
    with grpcproc v0.17.0, from which proc's notes start, and what was

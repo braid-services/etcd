@@ -220,14 +220,18 @@ func (c *Cluster) publish(ctx context.Context, self proc.Member, value []byte) (
 		return 0, fmt.Errorf("procetcd: register %s: %w", self.Name, err)
 	}
 	if err := c.claim(ctx, self, value, grant.ID); err != nil {
-		// Bounded, as etcd may be out of reach: the lease expires by itself
-		// within the TTL.
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(c.ttl)*time.Second)
-		_, _ = c.lease.Revoke(rctx, grant.ID)
-		cancel()
+		c.revoke(ctx, grant.ID)
 		return 0, err
 	}
 	return grant.ID, nil
+}
+
+// revoke revokes a lease nothing is published under, waiting at most its
+// TTL: etcd may be out of reach, and the lease expires by itself by then.
+func (c *Cluster) revoke(ctx context.Context, id clientv3.LeaseID) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(c.ttl)*time.Second)
+	defer cancel()
+	_, _ = c.lease.Revoke(ctx, id)
 }
 
 // claim puts self's record under lease, unless a newer incarnation's is
@@ -287,7 +291,6 @@ func (c *Cluster) keep(ctx context.Context, self proc.Member, value []byte, leas
 			}
 			if errors.Is(err, ErrSuperseded) {
 				c.log.Error("replaced by a newer incarnation, not registering again", "node", self.Name, "err", err)
-				lease.Store(0)
 				return
 			}
 		}
