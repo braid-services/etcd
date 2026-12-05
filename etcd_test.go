@@ -21,11 +21,11 @@ import (
 )
 
 // Guards I05, I09.
-func TestRegisterResolveAndMembers(t *testing.T) {
+func TestRegisterAndResolve(t *testing.T) {
 	t.Parallel()
 	cli := procetcd.StartEtcd(t)
 	c := procetcd.New(cli, "/test/", procetcd.WithTTL(5*time.Second))
-	withdraw, err := c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 7}, "10.0.0.1:9000")
+	withdraw, err := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 7}, "10.0.0.1:9000", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,33 +35,61 @@ func TestRegisterResolveAndMembers(t *testing.T) {
 	if _, err := c.Resolve(t.Context(), "nobody"); !errors.Is(err, procetcd.ErrNotRegistered) {
 		t.Fatalf("got %v", err)
 	}
-	// A record that is not JSON, and one without an address.
-	_, _ = cli.Put(t.Context(), "/test/nodes/garbage", "{not json")
-	if _, err := c.Resolve(t.Context(), "garbage"); err == nil || !strings.Contains(err.Error(), "bad record") {
-		t.Fatalf("garbage resolved: %v", err)
+	// Records it cannot answer for: one that is not JSON, one with a field
+	// it cannot read, one that names another node, and one without an
+	// address.
+	for key, value := range map[string]string{
+		"garbage": "{not json",
+		"typo":    `{"name":"typo","addr":"typo:1","incarnation":"one"}`,
+		"other":   `{"name":"b","incarnation":1,"addr":"b:1"}`,
+		"b":       `{"name":"b","incarnation":1}`,
+	} {
+		if _, err := cli.Put(t.Context(), "/test/nodes/"+key, value); err != nil {
+			t.Fatal(err)
+		}
 	}
-	noAddr, err := c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "")
-	if err != nil {
-		t.Fatal(err)
+	for name, want := range map[string]string{"garbage": "bad record", "typo": "bad record", "other": `names "b"`, "b": "without an address"} {
+		if _, err := c.Resolve(t.Context(), name); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Resolve(%q): %v, want %q", name, err, want)
+		}
 	}
-	if _, err := c.Resolve(t.Context(), "b"); err == nil {
-		t.Fatal("resolved a node without an address")
-	}
-	members, err := c.Members(t.Context())
-	if err != nil || len(members) != 2 || members[0].Name != "a" || members[0].Incarnation != 7 || members[1].Name != "b" {
-		t.Fatalf("%+v %v", members, err) // garbage is skipped
-	}
-	// Withdrawing removes the key at once.
+	// Withdrawing removes the key at once, and a second withdraw does
+	// nothing.
 	if err := withdraw(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	_ = noAddr(t.Context())
 	if _, err := c.Resolve(t.Context(), "a"); !errors.Is(err, procetcd.ErrNotRegistered) {
 		t.Fatalf("still registered: %v", err)
 	}
-	// Withdrawing twice revokes a lease that is gone.
-	if err := withdraw(t.Context()); err == nil {
-		t.Fatal("second withdraw succeeded")
+	if err := withdraw(t.Context()); err != nil {
+		t.Fatalf("second withdraw: %v", err)
+	}
+}
+
+// Register refuses a node peers could not find by its record, and
+// publishes nothing for it.
+// Guards I14.
+func TestRegisterRefusesWhatPeersCouldNotFind(t *testing.T) {
+	t.Parallel()
+	cli := procetcd.StartEtcd(t)
+	c := procetcd.New(cli, "/f")
+	for _, tc := range []struct {
+		id       proc.NodeID
+		addr     string
+		metadata map[string]string
+	}{
+		{proc.NodeID{Incarnation: 1}, "a:1", nil},                                          // no name
+		{proc.NodeID{Name: "a", Incarnation: 1}, "", nil},                                  // no address
+		{proc.NodeID{Name: "a\xff", Incarnation: 1}, "a:1", nil},                           // a name JSON cannot carry
+		{proc.NodeID{Name: "a", Incarnation: 1}, "a\xff:1", nil},                           // an address it cannot
+		{proc.NodeID{Name: "a", Incarnation: 1}, "a:1", map[string]string{"zone": "\xff"}}, // metadata it cannot
+	} {
+		if _, err := c.Register(t.Context(), tc.id, tc.addr, tc.metadata); err == nil {
+			t.Errorf("registered %q at %q with %q", tc.id.Name, tc.addr, tc.metadata)
+		}
+	}
+	if resp, err := cli.Get(t.Context(), "/f/", clientv3.WithPrefix()); err != nil || len(resp.Kvs) != 0 {
+		t.Fatalf("published %v, %v", resp.Kvs, err)
 	}
 }
 
@@ -71,7 +99,7 @@ func TestWatch(t *testing.T) {
 	cli := procetcd.StartEtcd(t)
 	c := procetcd.New(cli, "/w")
 	_, _ = cli.Put(t.Context(), "/w/nodes/0", "{") // listed before a, and skipped
-	_, _ = c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1, Metadata: map[string]string{"version": "1.2"}}, "a:1")
+	_, _ = c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", map[string]string{"version": "1.2"})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	events, err := c.Watch(ctx)
@@ -83,7 +111,7 @@ func TestWatch(t *testing.T) {
 	if ev := procetcd.Next(t, events); !ev.Up || !reflect.DeepEqual(ev.Member, proc.Member{Name: "a", Incarnation: 1, Metadata: map[string]string{"version": "1.2"}}) {
 		t.Fatalf("%+v", ev)
 	}
-	wb, _ := c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "b:1")
+	wb, _ := c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
 	if ev := procetcd.Next(t, events); !ev.Up || ev.Member.Name != "b" {
 		t.Fatalf("%+v", ev)
 	}
@@ -93,20 +121,18 @@ func TestWatch(t *testing.T) {
 		t.Fatalf("%+v", ev)
 	}
 	// a restarts before its old lease expired: the new incarnation replaces it.
-	wa2, _ := c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 2}, "a:2")
+	wa2, _ := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 2}, "a:2", nil)
 	if ev := procetcd.Next(t, events); !ev.Up || ev.Member.Incarnation != 2 {
 		t.Fatalf("%+v", ev)
 	}
-	// Garbage is skipped; deleting it is a down for whichever incarnation.
+	// Garbage is skipped, and deleting it reports nothing: it was never up.
 	_, _ = cli.Put(t.Context(), "/w/nodes/junk", "{")
 	_, _ = cli.Delete(t.Context(), "/w/nodes/junk")
-	if ev := procetcd.Next(t, events); ev.Up || !reflect.DeepEqual(ev.Member, proc.Member{Name: "junk"}) {
-		t.Fatalf("%+v", ev)
-	}
 	// One response with several events: each is reported, past one that
-	// cannot be read.
+	// cannot be read and one that names another node.
 	if _, err := cli.Txn(t.Context()).Then(
 		clientv3.OpPut("/w/nodes/0junk", "{"),
+		clientv3.OpPut("/w/nodes/0other", `{"name":"e","incarnation":1}`),
 		clientv3.OpPut("/w/nodes/c", `{"name":"c","incarnation":1}`),
 		clientv3.OpPut("/w/nodes/d", `{"name":"d","incarnation":1}`),
 	).Commit(); err != nil {
@@ -117,8 +143,36 @@ func TestWatch(t *testing.T) {
 			t.Fatalf("%+v, want %s up", ev, name)
 		}
 	}
+	// a registers again as it was, under a new lease: up again, which tells
+	// proc to dial it at once.
+	again, err := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 2}, "a:2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = again(t.Context()) }()
+	if ev := procetcd.Next(t, events); !ev.Up || ev.Member.Name != "a" || ev.Member.Incarnation != 2 {
+		t.Fatalf("%+v, want a#2 up", ev)
+	}
+	// a's record is overwritten with one that names another node: a has
+	// left, as a list would find.
+	if _, err := cli.Put(t.Context(), "/w/nodes/a", `{"name":"e","incarnation":1}`); err != nil {
+		t.Fatal(err)
+	}
+	if ev := procetcd.Next(t, events); ev.Up || ev.Member.Name != "a" || ev.Member.Incarnation != 2 {
+		t.Fatalf("%+v, want a#2 down", ev)
+	}
+	// Deleting its key then reports nothing, a being down already, and the
+	// events after it are reported.
+	if _, err := cli.Txn(t.Context()).Then(
+		clientv3.OpDelete("/w/nodes/a"),
+		clientv3.OpPut("/w/nodes/g", `{"name":"g","incarnation":1}`),
+	).Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if ev := procetcd.Next(t, events); !ev.Up || ev.Member.Name != "g" {
+		t.Fatalf("%+v, want g up", ev)
+	}
 	_ = wa2(t.Context())
-	procetcd.Next(t, events)
 	cancel()
 	for range events {
 	}
@@ -129,7 +183,7 @@ func TestLostLeaseRegistersAgain(t *testing.T) {
 	t.Parallel()
 	cli := procetcd.StartEtcd(t)
 	c := procetcd.New(cli, "/l", procetcd.WithRetry(10*time.Millisecond), procetcd.WithTTL(3*time.Second))
-	withdraw, err := c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "a:1")
+	withdraw, err := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +228,7 @@ func TestWithRetryPausesBeforeRegisteringAgain(t *testing.T) {
 	cli := procetcd.StartEtcd(t)
 	logs := make(logged, 16)
 	c := procetcd.New(cli, "/p", procetcd.WithRetry(time.Hour), procetcd.WithTTL(3*time.Second), procetcd.WithLogger(slog.New(logs)))
-	withdraw, err := c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "a:1")
+	withdraw, err := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +238,7 @@ func TestWithRetryPausesBeforeRegisteringAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.After(10 * time.Second)
-	for msg := ""; msg != "lease lost, registering again"; {
+	for msg := ""; msg != "lease lost"; {
 		select {
 		case msg = <-logs:
 		case <-deadline:
@@ -198,13 +252,15 @@ func TestWithRetryPausesBeforeRegisteringAgain(t *testing.T) {
 }
 
 // A lease whose keepalives are answered is kept: the key stays under the
-// lease it was registered with.
+// lease it was registered with, and nothing is logged, the withdraw
+// included.
 // Guards I12.
 func TestAnsweredKeepalivesKeepTheLease(t *testing.T) {
 	t.Parallel()
 	cli := procetcd.StartEtcd(t)
-	c := procetcd.New(cli, "/k", procetcd.WithTTL(3*time.Second))
-	withdraw, err := c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "a:1")
+	logs := make(logged, 16)
+	c := procetcd.New(cli, "/k", procetcd.WithTTL(3*time.Second), procetcd.WithLogger(slog.New(logs)))
+	withdraw, err := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +270,12 @@ func TestAnsweredKeepalivesKeepTheLease(t *testing.T) {
 	time.Sleep(4 * time.Second) // past the TTL, through several keepalives
 	if resp, _ := cli.Get(t.Context(), "/k/nodes/a"); len(resp.Kvs) != 1 || resp.Kvs[0].Lease != first {
 		t.Fatalf("the key is %v, not under lease %x", resp.Kvs, first)
+	}
+	if err := withdraw(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("logged %q", <-logs)
 	}
 }
 
@@ -228,7 +290,7 @@ func TestWithTTLRoundsUpToWholeSeconds(t *testing.T) {
 	}{{5 * time.Second, 5}, {4500 * time.Millisecond, 5}} {
 		c := procetcd.New(cli, "/t", procetcd.WithTTL(tc.ttl))
 		name := tc.ttl.String()
-		withdraw, err := c.Register(t.Context(), proc.Member{Name: name, Incarnation: 1}, "a:1")
+		withdraw, err := c.Register(t.Context(), proc.NodeID{Name: name, Incarnation: 1}, "a:1", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -238,6 +300,65 @@ func TestWithTTLRoundsUpToWholeSeconds(t *testing.T) {
 		if err != nil || lease.GrantedTTL != tc.want {
 			t.Fatalf("WithTTL(%v) granted %+v, %v; want %ds", tc.ttl, lease, err, tc.want)
 		}
+	}
+}
+
+// Once its client is closed, a Cluster tries nothing again: keep stops,
+// leaving the withdraw a lease it can no longer revoke, which it says, and
+// the watch lists nothing again, and ends with its ctx. The lease was not
+// lost, and keep does not say it was; the watch ended, which follow may say.
+// Guards I15.
+func TestClosedClientStopsTheRetries(t *testing.T) {
+	t.Parallel()
+	own, err := clientv3.New(clientv3.Config{Endpoints: procetcd.StartEtcd(t).Endpoints(), DialTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := make(logged, 256)
+	c := procetcd.New(own, "/z", procetcd.WithRetry(10*time.Millisecond), procetcd.WithLogger(slog.New(logs)))
+	withdraw, err := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events, err := c.Watch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	procetcd.Next(t, events)
+	_ = own.Close()
+	// Each loop says that it stops, and then, ten retry intervals on,
+	// nothing more has been said, but for the watch ending.
+	const keepStops, followStops = "the etcd client is closed, not registering again", "the etcd client is closed, no more member events"
+	seen := map[string]int{}
+	deadline := time.After(10 * time.Second)
+	for seen[keepStops] == 0 || seen[followStops] == 0 {
+		select {
+		case msg := <-logs:
+			seen[msg]++
+		case <-deadline:
+			t.Fatalf("logged %v", seen)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	for len(logs) > 0 {
+		seen[<-logs]++
+	}
+	broken := seen["watch broken"]
+	if len(seen) != 2+min(broken, 1) || seen[keepStops] != 1 || seen[followStops] != 1 || broken > 1 {
+		t.Fatalf("logged %v", seen)
+	}
+	if err := withdraw(t.Context()); err == nil {
+		t.Fatal("withdrew through a closed client")
+	}
+	select {
+	case _, ok := <-events:
+		t.Fatalf("an event after the client closed, or the channel closed before ctx: %v", ok)
+	default:
+	}
+	cancel()
+	for range events {
 	}
 }
 
@@ -264,19 +385,19 @@ func TestReplacedInstanceDoesNotTakeTheNameBack(t *testing.T) {
 	cli := procetcd.StartEtcd(t)
 	logs := make(logged, 16)
 	c := procetcd.New(cli, "/r", procetcd.WithRetry(10*time.Millisecond), procetcd.WithTTL(3*time.Second), procetcd.WithLogger(slog.New(logs)))
-	old, err := c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "b:1")
+	old, err := c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = old(t.Context()) }()
 	resp, _ := cli.Get(t.Context(), "/r/nodes/b")
 	lease := clientv3.LeaseID(resp.Kvs[0].Lease)
-	current, err := c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 2}, "b:2")
+	current, err := c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 2}, "b:2", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = current(t.Context()) }()
-	if _, err := c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "b:1"); !errors.Is(err, procetcd.ErrSuperseded) {
+	if _, err := c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil); !errors.Is(err, procetcd.ErrSuperseded) {
 		t.Fatalf("got %v", err)
 	}
 	// The old instance's lease is lost, as when etcd was out of its reach.
@@ -331,7 +452,7 @@ func node(t *testing.T, c *procetcd.Cluster, name string) *proc.Node {
 	if err := n.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if withdraw, err = c.Register(t.Context(), proc.Member{Name: name, Incarnation: n.ID().Incarnation}, ln.Addr().String()); err != nil {
+	if withdraw, err = c.Register(t.Context(), n.ID(), ln.Addr().String(), nil); err != nil {
 		t.Fatal(err)
 	}
 	return n

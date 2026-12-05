@@ -1,16 +1,22 @@
 package procetcd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"braid.services/proc"
@@ -87,9 +93,10 @@ type faultLease struct {
 	// keepFailed, if set, runs as a KeepAlive fails: a test arms through it
 	// what keep meets next, before keep can reach it. Set it while no keep
 	// of the Cluster runs.
-	keepFailed func()
-	silent     atomic.Bool // KeepAlives that are never answered
-	revoked    atomic.Int32
+	keepFailed  func()
+	revoked     atomic.Int32
+	failRevokes atomic.Int32 // fail this many Revokes, with revokeErr
+	revokeErr   error        // errInjected if nil; set while nothing revokes
 	// hang has Revoke wait for ctx, as clientv3's does when etcd is out of
 	// reach, closing hanging first.
 	hang    atomic.Bool
@@ -111,16 +118,14 @@ func (f *faultLease) KeepAlive(ctx context.Context, id clientv3.LeaseID) (<-chan
 		}
 		return nil, errInjected
 	}
-	if f.silent.Load() { // sent, and never answered
-		ch := make(chan *clientv3.LeaseKeepAliveResponse)
-		context.AfterFunc(ctx, func() { close(ch) })
-		return ch, nil
-	}
 	return f.Lease.KeepAlive(ctx, id)
 }
 
 func (f *faultLease) Revoke(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseRevokeResponse, error) {
 	f.revoked.Add(1)
+	if f.failRevokes.Add(-1) >= 0 {
+		return nil, cmp.Or(f.revokeErr, errInjected)
+	}
 	if f.hang.Load() {
 		close(f.hanging)
 		<-ctx.Done()
@@ -167,37 +172,43 @@ func setup(t *testing.T) env {
 func TestEtcdErrorsSurface(t *testing.T) {
 	t.Parallel()
 	e := setup(t)
-	e.kv.failGets.Store(3)
+	e.kv.failGets.Store(2)
 	if _, err := e.c.Resolve(t.Context(), "a"); !errors.Is(err, errInjected) {
 		t.Fatalf("Resolve: %v", err)
-	}
-	if _, err := e.c.Members(t.Context()); !errors.Is(err, errInjected) {
-		t.Fatalf("Members: %v", err)
 	}
 	if _, err := e.c.Watch(t.Context()); !errors.Is(err, errInjected) {
 		t.Fatalf("Watch: %v", err)
 	}
 	e.lease.failGrants.Store(1)
-	if _, err := e.c.Register(t.Context(), proc.Member{Name: "a"}, ""); !errors.Is(err, errInjected) {
+	if _, err := e.c.Register(t.Context(), proc.NodeID{Name: "a"}, "a:1", nil); !errors.Is(err, errInjected) {
 		t.Fatalf("Register (grant): %v", err)
 	}
 	e.kv.failTxns(errInjected)
-	if _, err := e.c.Register(t.Context(), proc.Member{Name: "a"}, ""); !errors.Is(err, errInjected) {
+	if _, err := e.c.Register(t.Context(), proc.NodeID{Name: "a"}, "a:1", nil); !errors.Is(err, errInjected) {
 		t.Fatalf("Register (txn): %v", err)
 	}
 	if e.lease.revoked.Load() != 1 {
 		t.Fatal("the lease of a failed put was not revoked")
 	}
 	e.kv.failTxns(nil)
+	withdraw, err := e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.lease.failRevokes.Store(1)
+	if err := withdraw(t.Context()); !errors.Is(err, errInjected) {
+		t.Fatalf("withdraw: %v", err)
+	}
 	e.kv.failGets.Store(1)
-	if _, err := e.c.Register(t.Context(), proc.Member{Name: "a"}, ""); !errors.Is(err, errInjected) {
+	if _, err := e.c.Register(t.Context(), proc.NodeID{Name: "a"}, "a:1", nil); !errors.Is(err, errInjected) {
 		t.Fatalf("Register (get): %v", err)
 	}
 }
 
 // A registration that comes in between claim's read and its write is judged
 // too, whether the key was there or not: a newer incarnation's stays, an
-// older one's is replaced. So is a record that cannot be read.
+// older one's is replaced. So is a record that cannot be read, or that
+// names another node.
 // Guards I01.
 func TestClaimJudgesARegistrationThatCameMeanwhile(t *testing.T) {
 	t.Parallel()
@@ -205,7 +216,7 @@ func TestClaimJudgesARegistrationThatCameMeanwhile(t *testing.T) {
 	register := func(inc uint64) error {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		withdraw, err := e.c.Register(ctx, proc.Member{Name: "b", Incarnation: inc}, "b")
+		withdraw, err := e.c.Register(ctx, proc.NodeID{Name: "b", Incarnation: inc}, "b", nil)
 		if err == nil {
 			t.Cleanup(func() { _ = withdraw(context.Background()) })
 		}
@@ -217,7 +228,7 @@ func TestClaimJudgesARegistrationThatCameMeanwhile(t *testing.T) {
 		if err != nil || len(resp.Kvs) != 1 {
 			t.Fatal(resp, err)
 		}
-		m, _ := decode(resp.Kvs[0].Value)
+		m, _ := decode("b", resp.Kvs[0].Value)
 		return m.Incarnation
 	}
 	put := func(inc uint64) func() {
@@ -241,6 +252,12 @@ func TestClaimJudgesARegistrationThatCameMeanwhile(t *testing.T) {
 	if err := register(1); err != nil || registered() != 1 {
 		t.Fatal(err, registered())
 	}
+	if _, err := e.cli.Put(t.Context(), "/x/nodes/b", `{"name":"c","incarnation":9}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := register(2); err != nil || registered() != 2 {
+		t.Fatal(err, registered())
+	}
 }
 
 // withdraw waits for keep no longer than its ctx: keep may be revoking the
@@ -255,7 +272,7 @@ func TestWithdrawDoesNotWaitOutKeepsCleanup(t *testing.T) {
 	// revokes that registration's lease, which hangs.
 	e.lease.failKeeps.Store(1)
 	e.lease.keepFailed = func() { e.kv.failGets.Store(1 << 20) }
-	withdraw, err := e.c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "b:1")
+	withdraw, err := e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +292,7 @@ func TestKeepStopsWhenANewerIncarnationIsRegistered(t *testing.T) {
 	t.Parallel()
 	e := setup(t)
 	e.c.ttl = 3 // keep finds the revoked lease at its next keepalive, a third of this
-	withdraw, err := e.c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "b:1")
+	withdraw, err := e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,12 +301,13 @@ func TestKeepStopsWhenANewerIncarnationIsRegistered(t *testing.T) {
 	if _, err := e.cli.Put(t.Context(), "/x/nodes/b", `{"name":"b","incarnation":2}`); err != nil {
 		t.Fatal(err)
 	}
-	grants := e.lease.grants.Load()
+	grants, revoked := e.lease.grants.Load(), e.lease.revoked.Load()
 	if _, err := e.cli.Revoke(t.Context(), old); err != nil {
 		t.Fatal(err)
 	}
+	// keep registers again, finds b#2, and revokes the lease it was granted.
 	deadline := time.Now().Add(10 * time.Second)
-	for e.lease.grants.Load() == grants {
+	for e.lease.grants.Load() == grants || e.lease.revoked.Load() == revoked {
 		if time.Now().After(deadline) {
 			t.Fatal("never tried to register again")
 		}
@@ -305,30 +323,29 @@ func TestKeepStopsWhenANewerIncarnationIsRegistered(t *testing.T) {
 		t.Fatalf("took the name back: %s", resp.Kvs[0].Value)
 	}
 	// Nothing is published: nothing to withdraw.
-	if err := withdraw(t.Context()); err != nil {
-		t.Fatal(err)
+	revoked = e.lease.revoked.Load()
+	if err := withdraw(t.Context()); err != nil || e.lease.revoked.Load() != revoked {
+		t.Fatalf("withdraw: %v, and %d revoked", err, e.lease.revoked.Load()-revoked)
 	}
 }
 
-// A withdraw while keep registers again, after the lease was lost, has
-// nothing to revoke: the lost lease is gone, and nothing else is published.
+// A withdraw while keep registers again revokes the lease that was lost:
+// etcd may hold it yet, and the key under it, when the client gave up on
+// it first.
 // Guards I05.
 func TestWithdrawWhileRegisteringAgain(t *testing.T) {
 	t.Parallel()
 	e := setup(t)
-	e.c.ttl = 3 // keep finds the revoked lease at its next keepalive, a third of this
-	withdraw, err := e.c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "b:1")
+	// The lease is lost to the client at once, and etcd keeps it; registering
+	// again fails, and keeps trying.
+	e.lease.failKeeps.Store(1)
+	e.lease.keepFailed = func() { e.lease.failGrants.Store(1 << 20) }
+	withdraw, err := e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, _ := e.cli.Get(t.Context(), "/x/nodes/b")
-	e.lease.failGrants.Store(1 << 20) // registering again fails, and keeps trying
-	grants := e.lease.grants.Load()
-	if _, err := e.cli.Revoke(t.Context(), clientv3.LeaseID(resp.Kvs[0].Lease)); err != nil {
-		t.Fatal(err)
-	}
 	deadline := time.Now().Add(10 * time.Second)
-	for e.lease.grants.Load() == grants {
+	for e.lease.grants.Load() < 2 {
 		if time.Now().After(deadline) {
 			t.Fatal("never tried to register again")
 		}
@@ -337,16 +354,19 @@ func TestWithdrawWhileRegisteringAgain(t *testing.T) {
 	if err := withdraw(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	if resp, _ := e.cli.Get(t.Context(), "/x/nodes/b"); len(resp.Kvs) != 0 {
+		t.Fatalf("withdrawn, and still registered: %v", resp.Kvs)
+	}
 }
 
-// Guards I03.
+// Guards I03, I04.
 func TestKeepRegistersAgainThroughFailures(t *testing.T) {
 	t.Parallel()
 	e := setup(t)
 	// KeepAlive fails at once, and so does the first registration after it.
 	e.lease.failKeeps.Store(1)
 	e.lease.keepFailed = func() { e.lease.failGrants.Store(1) }
-	withdraw, err := e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "a:1")
+	withdraw, err := e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +390,7 @@ func TestKeepRegistersAgainThroughFailures(t *testing.T) {
 	e.lease.failKeeps.Store(1)
 	e.lease.keepFailed = nil
 	e.c.retry = time.Hour
-	withdraw, err = e.c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "b:1")
+	withdraw, err = e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +402,7 @@ func TestKeepRegistersAgainThroughFailures(t *testing.T) {
 	e.c.retry = 5 * time.Millisecond
 	e.lease.failKeeps.Store(1)
 	e.lease.keepFailed = func() { e.lease.failGrants.Store(1 << 20) }
-	withdraw, err = e.c.Register(t.Context(), proc.Member{Name: "c", Incarnation: 1}, "c:1")
+	withdraw, err = e.c.Register(t.Context(), proc.NodeID{Name: "c", Incarnation: 1}, "c:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,47 +435,155 @@ func TestWatchListsAgainFromWhatItFollowed(t *testing.T) {
 	b1 := proc.Member{Name: "b", Incarnation: 1}
 	c1 := proc.Member{Name: "c", Incarnation: 1}
 	d1 := proc.Member{Name: "d", Incarnation: 1}
-	wb, _ := e.c.Register(t.Context(), b1, "b:1")
-	wc, _ := e.c.Register(t.Context(), c1, "c:1")
+	e1 := proc.Member{Name: "e", Incarnation: 1}
+	h1 := proc.Member{Name: "h", Incarnation: 1}
+	wb, _ := e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
+	wc, _ := e.c.Register(t.Context(), proc.NodeID{Name: "c", Incarnation: 1}, "c:1", nil)
+	we, _ := e.c.Register(t.Context(), proc.NodeID{Name: "e", Incarnation: 1}, "e:1", nil)
+	wh, _ := e.c.Register(t.Context(), proc.NodeID{Name: "h", Incarnation: 1}, "h:1", nil)
+	defer func() { _ = wh(t.Context()) }()
 	b, _ := e.cli.Get(t.Context(), "/x/nodes/b")
 	c, _ := e.cli.Get(t.Context(), "/x/nodes/c")
-	// The scripted watch reports b and c coming, then b going.
+	ee, _ := e.cli.Get(t.Context(), "/x/nodes/e")
+	h, _ := e.cli.Get(t.Context(), "/x/nodes/h")
+	// The scripted watch reports b, c, e and h coming, then b going, and e's
+	// record overwritten with one that does not read.
 	first <- clientv3.WatchResponse{Events: []*clientv3.Event{
 		{Type: clientv3.EventTypePut, Kv: b.Kvs[0]},
 		{Type: clientv3.EventTypePut, Kv: c.Kvs[0]},
+		{Type: clientv3.EventTypePut, Kv: ee.Kvs[0]},
+		{Type: clientv3.EventTypePut, Kv: h.Kvs[0]},
 	}}
-	expect(proc.MemberEvent{Member: b1, Up: true}, proc.MemberEvent{Member: c1, Up: true})
+	expect(proc.MemberEvent{Member: b1, Up: true}, proc.MemberEvent{Member: c1, Up: true}, proc.MemberEvent{Member: e1, Up: true}, proc.MemberEvent{Member: h1, Up: true})
 	_ = wb(t.Context())
-	first <- clientv3.WatchResponse{Events: []*clientv3.Event{{Type: clientv3.EventTypeDelete, Kv: b.Kvs[0], PrevKv: b.Kvs[0]}}}
-	expect(proc.MemberEvent{Member: b1})
-	// While it is broken, c leaves: the list reports c down, and b not again.
+	_ = we(t.Context())
+	first <- clientv3.WatchResponse{Events: []*clientv3.Event{
+		{Type: clientv3.EventTypeDelete, Kv: b.Kvs[0], PrevKv: b.Kvs[0]},
+		{Type: clientv3.EventTypePut, Kv: &mvccpb.KeyValue{Key: ee.Kvs[0].Key, Value: []byte("{")}},
+	}}
+	expect(proc.MemberEvent{Member: b1}, proc.MemberEvent{Member: e1})
+	// While it is broken, c leaves: the list reports c down, and b and e
+	// not again, nor h, whose record is as the watch found it.
 	_ = wc(t.Context())
 	first <- clientv3.WatchResponse{CompactRevision: 1}
 	expect(proc.MemberEvent{Member: c1})
 	// Then d comes and goes within a retry interval: the watch reports it.
-	wd, _ := e.c.Register(t.Context(), d1, "d:1")
+	wd, _ := e.c.Register(t.Context(), proc.NodeID{Name: "d", Incarnation: 1}, "d:1", nil)
 	_ = wd(t.Context())
 	expect(proc.MemberEvent{Member: d1, Up: true}, proc.MemberEvent{Member: d1})
 }
 
-// A lease whose keepalives go unanswered is taken as lost, and the node
-// registers again under a new one.
-// Guards I04.
-func TestUnansweredKeepalivesRegisterAgain(t *testing.T) {
-	t.Parallel()
-	e := setup(t)
-	e.c.ttl = 2
-	e.lease.silent.Store(true)
-	withdraw, err := e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "a:1")
+// proxy forwards connections to an address until cut, which closes them
+// and refuses new ones until restore.
+type proxy struct {
+	ln    net.Listener
+	to    string
+	mu    sync.Mutex
+	down  bool       // guarded by mu
+	conns []net.Conn // guarded by mu
+}
+
+func newProxy(t *testing.T, to string) *proxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = withdraw(t.Context()) }()
-	resp, _ := e.cli.Get(t.Context(), "/x/nodes/a")
+	p := &proxy{ln: ln, to: to}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		p.cut()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go p.forward(c)
+		}
+	}()
+	return p
+}
+
+func (p *proxy) forward(c net.Conn) {
+	p.mu.Lock()
+	to, err := net.Conn(nil), errors.New("cut")
+	if !p.down {
+		to, err = net.Dial("tcp", p.to)
+	}
+	if err != nil {
+		p.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	p.conns = append(p.conns, c, to)
+	p.mu.Unlock()
+	go func() {
+		_, _ = io.Copy(to, c)
+		_ = to.Close()
+	}()
+	_, _ = io.Copy(c, to)
+	_ = c.Close()
+}
+
+func (p *proxy) cut() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.down = true
+	for _, c := range p.conns {
+		_ = c.Close()
+	}
+	p.conns = nil
+}
+
+func (p *proxy) restore() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.down = false
+}
+
+// A lease whose keepalives go unanswered, etcd being out of reach, is taken
+// as lost once its TTL runs out, before etcd is back; the node registers
+// again under a new lease when it is.
+// Guards I04.
+func TestUnansweredKeepalivesRegisterAgain(t *testing.T) {
+	t.Parallel()
+	cli := startEtcd(t)
+	p := newProxy(t, strings.TrimPrefix(cli.Endpoints()[0], "http://"))
+	through, err := clientv3.New(clientv3.Config{Endpoints: []string{"http://" + p.ln.Addr().String()}, DialTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = through.Close() })
+	lease := &faultLease{Lease: through}
+	c := newCluster(through, lease, through, "/u", WithTTL(2*time.Second), WithRetry(50*time.Millisecond), WithLogger(slog.New(slog.DiscardHandler)))
+	withdraw, err := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Bounded: the proxy may still be cut.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = withdraw(ctx)
+	})
+	resp, _ := cli.Get(t.Context(), "/u/nodes/a")
 	first := resp.Kvs[0].Lease
+	p.cut()
+	// keep tries to register again, which it does only once the lease is
+	// lost, with no answer from etcd to say so.
 	deadline := time.Now().Add(10 * time.Second)
+	for lease.grants.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("the lease was never taken as lost")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.restore()
+	deadline = time.Now().Add(20 * time.Second)
 	for {
-		resp, _ := e.cli.Get(t.Context(), "/x/nodes/a")
+		resp, _ := cli.Get(t.Context(), "/u/nodes/a")
 		if len(resp.Kvs) == 1 && resp.Kvs[0].Lease != first {
 			break
 		}
@@ -466,24 +594,78 @@ func TestUnansweredKeepalivesRegisterAgain(t *testing.T) {
 	}
 }
 
+// The withdraw revokes the lease keep holds, once: one whose revoke failed
+// may be called again, and a lease etcd ended already counts as revoked.
+// Guards I05.
+func TestWithdrawRevokesOnce(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	withdraw, err := e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.lease.failRevokes.Store(1)
+	if err := withdraw(t.Context()); !errors.Is(err, errInjected) {
+		t.Fatalf("withdraw: %v", err)
+	}
+	for range 2 {
+		if err := withdraw(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := e.lease.revoked.Load(); n != 2 {
+		t.Fatalf("revoked %d times, want 2: the failed one and the next", n)
+	}
+	if resp, _ := e.cli.Get(t.Context(), "/x/nodes/a"); len(resp.Kvs) != 0 {
+		t.Fatalf("withdrawn, and still registered: %v", resp.Kvs)
+	}
+	withdraw, err = e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.lease.revokeErr = rpctypes.ErrLeaseNotFound
+	e.lease.failRevokes.Store(1)
+	if err := withdraw(t.Context()); err != nil {
+		t.Fatalf("withdraw of a lease etcd ended: %v", err)
+	}
+}
+
+// Options of zero or less keep the defaults.
+// Guards I13.
+func TestOptionsBelowOneKeepTheDefaults(t *testing.T) {
+	t.Parallel()
+	for _, d := range []time.Duration{0, -time.Second} {
+		if c := newCluster(nil, nil, nil, "/", WithTTL(d), WithRetry(d)); c.ttl != 10 || c.retry != time.Second {
+			t.Errorf("WithTTL(%v), WithRetry(%v): TTL %ds, retry %v", d, d, c.ttl, c.retry)
+		}
+	}
+}
+
 // Guards I07.
 func TestWatchRecoversFromABrokenWatch(t *testing.T) {
 	t.Parallel()
 	e := setup(t)
-	_, _ = e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "a:1")
-	wb, _ := e.c.Register(t.Context(), proc.Member{Name: "b", Incarnation: 1}, "b:1")
+	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
+	wb, _ := e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
+	we, _ := e.c.Register(t.Context(), proc.NodeID{Name: "e", Incarnation: 1}, "e:1", map[string]string{"zone": "a"})
+	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "f", Incarnation: 1}, "f:1", nil)
 	first := make(chan clientv3.WatchResponse)
 	e.watcher.first = first
 	events, err := e.c.Watch(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	next(t, events)
-	next(t, events)
-	// While the watch sees nothing: b leaves, a restarts, c joins.
+	for range 4 {
+		next(t, events)
+	}
+	// While the watch sees nothing: b leaves, a restarts, c joins, e
+	// registers again in another zone, and f as it was.
 	_ = wb(t.Context())
-	_, _ = e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 2}, "a:2")
-	_, _ = e.c.Register(t.Context(), proc.Member{Name: "c", Incarnation: 1}, "c:1")
+	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 2}, "a:2", nil)
+	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "c", Incarnation: 1}, "c:1", nil)
+	_ = we(t.Context())
+	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "e", Incarnation: 1}, "e:1", map[string]string{"zone": "b"})
+	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "f", Incarnation: 1}, "f:1", nil)
 	// The watch breaks; the first attempt to list again fails too.
 	e.kv.failGets.Store(1)
 	first <- clientv3.WatchResponse{CompactRevision: 1}
@@ -492,6 +674,8 @@ func TestWatchRecoversFromABrokenWatch(t *testing.T) {
 		{Member: proc.Member{Name: "b", Incarnation: 1}},
 		{Member: proc.Member{Name: "a", Incarnation: 2}, Up: true},
 		{Member: proc.Member{Name: "c", Incarnation: 1}, Up: true},
+		{Member: proc.Member{Name: "e", Incarnation: 1, Metadata: map[string]string{"zone": "b"}}, Up: true},
+		{Member: proc.Member{Name: "f", Incarnation: 1}, Up: true},
 	}
 	for _, w := range want {
 		if ev := next(t, events); !reflect.DeepEqual(ev, w) {
@@ -499,7 +683,7 @@ func TestWatchRecoversFromABrokenWatch(t *testing.T) {
 		}
 	}
 	// And it follows the real watch from there.
-	_, _ = e.c.Register(t.Context(), proc.Member{Name: "d", Incarnation: 1}, "d:1")
+	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "d", Incarnation: 1}, "d:1", nil)
 	if ev := next(t, events); !ev.Up || ev.Member.Name != "d" {
 		t.Fatalf("%+v", ev)
 	}
@@ -531,24 +715,31 @@ func TestWatchStopsWhenNobodyReads(t *testing.T) {
 		run  func(t *testing.T, e env, ctx context.Context) <-chan struct{}
 	}{
 		{"snapshot", func(t *testing.T, e env, ctx context.Context) <-chan struct{} {
-			_, _ = e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "")
+			_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 			_, stopped := watch(t, e, ctx)
 			return stopped
 		}},
 		{"put", func(t *testing.T, e env, ctx context.Context) <-chan struct{} {
 			_, stopped := watch(t, e, ctx)
-			_, _ = e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "")
+			_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 			return stopped
 		}},
 		{"delete", func(t *testing.T, e env, ctx context.Context) <-chan struct{} {
-			w, _ := e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "")
+			w, _ := e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 			ev, stopped := watch(t, e, ctx)
 			next(t, ev)
 			_ = w(t.Context())
 			return stopped
 		}},
+		{"unreadable", func(t *testing.T, e env, ctx context.Context) <-chan struct{} {
+			_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
+			ev, stopped := watch(t, e, ctx)
+			next(t, ev)
+			_, _ = e.cli.Put(t.Context(), "/x/nodes/a", "{")
+			return stopped
+		}},
 		{"relist down", func(t *testing.T, e env, ctx context.Context) <-chan struct{} {
-			w, _ := e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "")
+			w, _ := e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 			first := make(chan clientv3.WatchResponse, 1)
 			e.watcher.first = first
 			ev, stopped := watch(t, e, ctx)
@@ -561,7 +752,7 @@ func TestWatchStopsWhenNobodyReads(t *testing.T) {
 			first := make(chan clientv3.WatchResponse, 1)
 			e.watcher.first = first
 			_, stopped := watch(t, e, ctx)
-			_, _ = e.c.Register(t.Context(), proc.Member{Name: "a", Incarnation: 1}, "")
+			_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 			first <- clientv3.WatchResponse{CompactRevision: 1}
 			return stopped
 		}},

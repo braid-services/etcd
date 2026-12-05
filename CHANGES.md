@@ -1,0 +1,94 @@
+# Changes
+
+Each release says what broke and how to move, what was added, and what was
+fixed. A change to the records under `<prefix>/nodes/` says whether nodes
+of the last release and the new one can share a prefix.
+
+## v0.1.0 (unreleased)
+
+The first release of `braid.services/etcd`: a braid.services/proc
+cluster's membership in etcd. A node registers under a lease it keeps
+alive, peers resolve its address from there, and when the lease ends
+every node that watches the cluster drops its links to it.
+
+It is pre-1.0: a minor release may break the API or the records, and its
+notes say how to move. It requires proc v0.1.0.
+
+```sh
+go get braid.services/etcd@v0.1.0
+```
+
+[pkg.go.dev/braid.services/etcd](https://pkg.go.dev/braid.services/etcd)
+has the API, [docs/DESIGN.md](docs/DESIGN.md) why each part is as it is,
+and [docs/INVARIANTS.md](docs/INVARIANTS.md) what the package promises.
+
+### Moving from floatdrop/grpcproc/etcd v0.17.0
+
+The package is `github.com/floatdrop/grpcproc/etcd` at v0.17.0, the
+release that goes with grpcproc v0.17.0, moved onto proc. To move:
+
+- **Imports.** `braid.services/etcd` is
+  `github.com/floatdrop/grpcproc/etcd`, its package `procetcd` is
+  `grpcprocetcd`, and its errors say `procetcd: `. braid.services/proc is
+  grpcproc, whose own moves
+  [its notes](https://github.com/braid-services/proc/blob/v0.1.0/CHANGES.md)
+  list.
+- **The application registers its node.** proc has no `Registrar`,
+  `Config.Advertise` or `Config.Metadata`, so `Start` registers nothing
+  and `Stop` withdraws nothing. After `Start`, call
+  `cluster.Register(ctx, node.ID(), addr, metadata)` with what was
+  `Advertise` and `Metadata`, and after `Stop` the withdraw it returned.
+  `Resolver` and `Membership` are the `Cluster`, as before.
+- **Global names are gone**, with `Cluster.Names`: proc's `Names` looks a
+  name up and no more, so `Config.Names` stays unset for an etcd cluster.
+- **`Members` is gone.** `Node.Members` lists the nodes the `Cluster`
+  reported, with their metadata.
+- **The records are v0.17.0's**, `<prefix>/nodes/<name>` holding
+  `{"name","incarnation","addr","metadata"}`, but proc's nodes and
+  grpcproc's do not share a cluster, as proc's notes say: give the braid
+  nodes a prefix of their own.
+- **`WithTTL` and `WithRetry` of zero or less keep the default**, where
+  v0.17.0 took them.
+
+### Fixed
+
+- The list after a broken watch compared incarnations only: a node that
+  registered again meanwhile, the same incarnation with other metadata,
+  went unreported, and `Node.Members` kept its old metadata; so did one
+  registered again as it was, whose peers then did not dial it at once,
+  as an up tells proc to. Each node whose record was put since is
+  reported up, as the watch would have.
+- A record that names another node than its key's was listed under its
+  name and followed under its key, so each list after a broken watch
+  reported it down and up. `Watch` skips it, `Resolve` refuses it, and a
+  registration replaces it. A node whose record was overwritten with one
+  that cannot be read stayed up until the next list after a broken watch
+  reported it down; the watch reports it down at once.
+- The delete of a key whose record could not be read was reported as a
+  node down, of incarnation 0, and so was the delete of the key of a node
+  reported down already. A delete reports only a node reported up, as it
+  was reported.
+- `Register` discarded the error encoding its record, for a name,
+  address or metadata that is not valid UTF-8, and published what was
+  left. It returns the error, and publishes nothing.
+- `Register` took a node without a name or an address, which `Resolve`
+  then refused. It refuses them.
+- A lease none of whose keepalives was answered within three quarters of
+  its TTL was given up, though etcd still kept it and the key under it: a
+  withdraw then revoked nothing, and the key stayed until the TTL. With a
+  TTL of zero or less, or under etcd's minimum, which etcd raises, the
+  check fired between keepalives that were answered, and the node
+  registered again every retry interval. A lease is now given up when
+  etcd's client gives it up: etcd ended it, or answered no keepalive for
+  the TTL it granted (the first keepalive, for the client's dial timeout
+  and a second, or 5s without one).
+- A withdraw while the node registered again, its lease lost, revoked
+  nothing, though etcd might hold the lease yet, and the key under it. It
+  revokes the lease lost.
+- A withdraw failed for a lease etcd had ended, which took the key with
+  it, and so did a second withdraw. Both return nil. A withdraw that
+  failed otherwise may be called again, and revokes the lease.
+- Once the etcd client was closed, a registration tried again every
+  retry interval, and a watch listed again, each logging every try, for
+  as long as the process ran. Both stop; a watch then lists nothing
+  again, and closes its channel when its ctx is done.

@@ -16,15 +16,21 @@ deleted; git keeps it.
 
 ## Status
 
-Phases 0, 1 and 2 are done (2026-12-05). The repository is on GitHub,
-and braid.services serves its path. The import brought v0.17.0's
-thirteen tests of `etcd.go`, which pass against proc v0.1.0 and etcd
-v3.7.4. The safety net: `docs/INVARIANTS.md` maps thirteen invariants
-to their guards, each broken on purpose; coverage is 100% and CI holds
-it there; both mutation passes leave no survivor but seven equivalents,
-listed with their reasons; and the tests, which ran in 27s, run in
-parallel in 7s, each with its etcd, and pass the nightly's stress,
-25 runs on each of 1, 2, 4 and 8 CPUs. Phase 3, the audit, is next.
+Phases 0 to 3 are done (2026-12-06). The repository is on GitHub, and
+braid.services serves its path. The import brought v0.17.0's thirteen
+tests of `etcd.go`, which pass against proc v0.1.0 and etcd v3.7.4. The
+safety net: `docs/INVARIANTS.md` maps the package's promises to their
+guards, each broken on purpose; coverage is 100% and CI holds it there;
+both mutation passes leave no survivor but the equivalents, listed with
+their reasons; and the tests run in parallel, each with its etcd, in
+about 10s, and pass the nightly's stress, 25 runs on each of 1, 2, 4 and
+8 CPUs.
+The audit: `Register` takes the node's ID, address and metadata (D9);
+`Members` and `alive`'s three-quarters check are gone, and
+`docs/DESIGN.md` says why, and why each identifier left stays; the bugs
+v0.17.0 let through are fixed, each with a test and a section of the
+map; and `CHANGES.md` says how to move from v0.17.0. Phase 4, the
+documentation, is next.
 
 ## Decisions
 
@@ -33,20 +39,19 @@ parallel in 7s, each with its etcd, and pass the nightly's stress,
 | D1 | Module `braid.services/etcd`, package `procetcd` at its root. The repository is github.com/braid-services/etcd, and braid.services serves the import path | An application imports it beside etcd's client, `go.etcd.io/etcd/client/v3`, and the two names do not mix. The site's `src/modules.ts` lists the module, as a prerelease until v0.1.0, and `src/content/strands.ts` no longer does |
 | D2 | Membership only: proc's `Resolver` and `Membership`, and the registration of a node. Global names, `Cluster.Names` over `<prefix>/names/`, are not imported | proc's `Names` is `Lookup` alone since v0.1.0: claiming, waiting for, releasing and fencing a name, most of v0.17.0's `names.go`, is no longer proc's to call. `Config.Names` stays unset for an etcd cluster until a later step designs claims (After: global names). What served names alone goes with them: `keep`'s calls to the store, and `leases` and `leaseOf`, by which a claim found its node's lease |
 | D3 | Fresh history: one import commit naming floatdrop/grpcproc@v0.17.0 | The rationale in v0.17.0's `etcd/README.md`, why a lease and not just the links, and how incarnations settle a restart, moves into this repository's `docs/DESIGN.md` as it is needed |
-| D4 | Dependencies: the standard library, braid.services/proc and etcd's client, `go.etcd.io/etcd/client/v3`; for the tests, etcd's server, `go.etcd.io/etcd/server/v3`, and the gRPC and protobuf that proc's API takes | The tests run a real etcd in the test process (`embed`), and fakes of the client's `KV`, `Lease` and `Watcher` reach the errors a real one rarely gives; their nodes listen on a `grpc.Server` and send a `proto.Message`. An application's build compiles the client, not the server. What procetcd needs of proc is changed in proc, not worked around here |
-| D5 | Registration is the application's call, as proc's v0.1.0 notes say: proc has no `Registrar`, `Config.Advertise`, `Config.Metadata` or `Member.Addr`. `Cluster.Register` stays, with v0.17.0's logic, called after `Start`, and its withdraw after `Stop` | Phase 1 gives `Register` the smallest change that compiles, the address beside the member: `Register(ctx, self proc.Member, addr string)`. Its shape is Q1 |
+| D4 | Dependencies: the standard library, braid.services/proc and etcd's client, `go.etcd.io/etcd/client/v3`, with the API module it requires, `go.etcd.io/etcd/api/v3`, for the errors etcd answers; for the tests, etcd's server, `go.etcd.io/etcd/server/v3`, and the gRPC and protobuf that proc's API takes | The tests run a real etcd in the test process (`embed`), and fakes of the client's `KV`, `Lease` and `Watcher` reach the errors a real one rarely gives; their nodes listen on a `grpc.Server` and send a `proto.Message`. An application's build compiles the client, not the server. What procetcd needs of proc is changed in proc, not worked around here |
+| D5 | Registration is the application's call, as proc's v0.1.0 notes say: proc has no `Registrar`, `Config.Advertise`, `Config.Metadata` or `Member.Addr`. `Cluster.Register` stays, with v0.17.0's logic, called after `Start`, and its withdraw after `Stop` | Phase 1 gives `Register` the smallest change that compiles, the address beside the member: `Register(ctx, self proc.Member, addr string)`. Its shape is D9 |
 | D6 | The keys stay v0.17.0's: a node is `<prefix>/nodes/<name>`, holding `{"name","incarnation","addr","metadata"}` as JSON, under its lease | `etcdctl get --prefix` reads them, and the prefix's other keys are left to later modules. proc's nodes and grpcproc's do not share a cluster (proc's v0.1.0 notes), so an installation that moves gives its braid nodes a prefix of their own |
 | D7 | Verification as in proc and actor: coverage at 100%, mutation testing in their two passes, an invariant map of what the package promises, and a test of proc nodes that find each other through etcd and drop their links when a lease ends | No formal model, and no `testing/synctest`: etcd keeps leases on its own clock, over real sockets, which a bubble's time does not reach. The tests wait for events with deadlines, so a nightly stress run, as actor's, measures their flakes |
 | D8 | The first tag is v0.1.0, and requires proc v0.1.0 or later | Never tag a version not meant to exist, as the proxy keeps it |
+| D9 | `Register(ctx, id proc.NodeID, addr string, metadata map[string]string)`, settled in Phase 3 (was Q1) | It takes what the record holds: `node.ID()`, the address the node's server listens on, and its metadata. Not a `proc.Member`, whose metadata is what a `Membership` reported and which has no address, nor the node, which knows neither |
 
 ## Open questions
 
 A question goes here with its default until decided and the phase that
 settles it, and moves to the decisions once settled.
 
-| # | Question | Default | Settled in |
-|---|---|---|---|
-| Q1 | What does `Register` take: `(ctx, self proc.Member, addr string)`, the import's; `(ctx, id proc.NodeID, addr string, metadata map[string]string)`; or the node, whose `ID` it reads? | The import's, unless the audit or the README's program finds it awkward | Phase 3 |
+None is open: Q1, what `Register` takes, is D9.
 
 ## Phase 0: bootstrap
 

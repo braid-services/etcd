@@ -37,3 +37,56 @@ registering when it finds a newer one there, rather than take the name
 back. proc's peers that have seen the newer incarnation refuse links from
 the older one too. Incarnations must therefore grow with each start: with
 proc's default, the start time, the hosts' clocks must agree.
+
+## What the API keeps
+
+Each exported identifier is something an application could not write in
+a few lines over proc and etcd's client, or would get wrong.
+
+- **`Cluster` and `New`.** One value serves every node of a process: it is
+  the node's `Resolver` and `Membership`, which proc calls, and registers
+  the nodes for them to find.
+- **`Register`** grants a lease, puts the record by a compare-and-swap
+  that refuses to replace a newer incarnation, keeps the lease alive,
+  registers again when it is lost unless a newer incarnation took the
+  name meanwhile, and returns a withdraw that waits for all that no longer
+  than its ctx. It takes what the record holds: the node's `proc.NodeID`,
+  which `Node.ID` returns from `NewNode` on, the address its gRPC server
+  listens on, and its metadata. Not a `proc.Member`, whose metadata is
+  what a `Membership` reported and which has no address, nor the node,
+  which knows neither its address nor its metadata.
+- **`Resolve` and `Watch`** are proc's `Resolver` and `Membership`; proc
+  calls them, the application does not.
+- **`WithTTL`** is how long a node that stops answering stays registered:
+  how long its peers go on trying it, against how long etcd may be out of
+  a node's reach before the node registers again.
+- **`WithRetry`** is the pause between attempts to register again, or to
+  list again after a broken watch, which a deployment and a test set
+  differently.
+- **`WithLogger`**: a lease lost, a watch broken, a record skipped, a node
+  superseded go where the application's logs go.
+- **`ErrNotRegistered`** tells a node absent from etcd from one etcd could
+  not be asked about.
+- **`ErrSuperseded`** tells a node that a newer incarnation of it is
+  registered: it was replaced, and should stop rather than try again.
+
+## What went
+
+- **`Members`**, the registered nodes read from etcd. `Node.Members` lists
+  the nodes the `Cluster` reported, with their metadata, and an
+  application that wants etcd's own list reads the prefix.
+- **The three-quarters check.** v0.17.0 gave a lease up when none of its
+  keepalives was answered within three quarters of its TTL, before etcd
+  could end it: a node holding global names stopped acting as their holder
+  before etcd could give them to another. Global names are not in this
+  module, so nothing needs that margin, and it did harm: it gave up a
+  lease etcd still kept, with the key under it, which a withdraw then did
+  not revoke, and it counted from the TTL asked for, not the one etcd
+  granted, so a short TTL gave up leases whose keepalives were answered.
+  Now a lease is lost when etcd's client says so, closing the keepalive
+  channel: etcd ended it, or answered no keepalive for the TTL it granted
+  (the first keepalive, for the client's dial timeout and a second, or 5s
+  without one). Until the node is registered again, `keep` holds the lease
+  lost for a withdraw to revoke: the client may give up on a lease before
+  etcd does. Once it is, the lease lost holds no key, and is left to end
+  by itself.

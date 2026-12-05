@@ -11,16 +11,18 @@
 # marked on their line instead: //nomutant:<type> <reason>.
 
 # A log record dropped: logs are not part of what the package promises.
-bb3a3b8d81170e38  etcd.go follow, watch broken: drops a log record only
+e31c356f154e6b48  etcd.go follow, watch broken: drops a log record only
 bd0c3fae6b0ee728  etcd.go follow, listing members failed: drops a log record only
+94dc06a2f2f827ab  etcd.go keep, registering again failed: drops a log record only
 
 # The return after a send emit gave up on, as the watch's ctx is done: follow
 # still ends (I08), as the watch's channel closes with that ctx and follow
 # returns at its next wait on the retry interval. A reader still receiving
 # after the ctx is done may be sent an event either way, as emit's select
 # picks at random between a ready send and the done ctx.
-c310b302d6d79695  etcd.go follow, the snapshot: follow ends all the same
-a61ad3ea4b1a35d3  etcd.go follow, a put: follow ends all the same
-d648eb0cad649083  etcd.go follow, a delete: follow ends all the same
-f8a962b9609870b2  etcd.go follow, the list's downs: follow ends all the same
-a32ea6adc22cc7f8  etcd.go follow, the list's ups: follow ends all the same
+264b6ef86ee52834  etcd.go follow, the snapshot: follow ends all the same
+d41f2bb1e3063009  etcd.go follow, a put: follow ends all the same
+5cb4a278c5385747  etcd.go follow, a put that cannot be read: follow ends all the same
+621a94bf02383ff6  etcd.go follow, a delete: follow ends all the same
+044d170a8d6060e3  etcd.go follow, the list's downs: follow ends all the same
+a3ad3ba4f6dfc911  etcd.go follow, the list's ups: follow ends all the same
