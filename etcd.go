@@ -1,8 +1,13 @@
 // Package procetcd keeps a braid.services/proc cluster's membership in
-// etcd. A node registers under a lease it keeps alive; peers resolve its
-// address from there; and when the lease ends, because the node stopped or
-// because it stopped answering, every node that watches the cluster drops
-// its links to it, firing Down{noconnection} for monitors across them.
+// etcd. A node registers under a lease it keeps alive, and its peers
+// resolve its address from there. When the lease ends because etcd stopped
+// hearing from the node for the TTL, though its connections may still be
+// up, every node that watches the cluster drops its links to it, and
+// monitors across them fire Down{noconnection}.
+//
+// One Cluster serves every node of a process as its Resolver and
+// Membership. proc publishes nothing itself: the application registers a
+// node after its Start, and withdraws it after its Stop.
 //
 //	cluster := procetcd.New(etcdClient, "/braid/prod")
 //	node, err := proc.NewNode(proc.Config{
@@ -12,13 +17,15 @@
 //	})
 //	// after node.Start:
 //	withdraw, err := cluster.Register(ctx, node.ID(), "10.0.0.5:9000", nil)
-//	// after node.Stop: withdraw(ctx)
+//	// after node.Stop:
+//	err = withdraw(ctx)
 //
 // Each node is one key, <prefix>/nodes/<name>, holding its name,
 // incarnation, address and metadata as JSON. A node that registers a name
 // already present replaces it: a restarted node supersedes its previous
-// incarnation, whose lease has not yet expired. An older incarnation never
-// replaces a newer one.
+// incarnation, whose lease may not have ended yet. An older incarnation
+// never replaces a newer one, so incarnations must grow with each start:
+// with proc's default, the start time, the hosts' clocks must agree.
 package procetcd
 
 import (

@@ -22,11 +22,15 @@ and proc nodes over real TCP (`node`); `internal_test.go` reaches what a
 healthy etcd never does, through fakes wrapped around a real client
 (`faultKV`, `faultLease`, `scriptedWatcher`) handed to `newCluster`;
 `helpers_test.go` holds what both share, `startEtcd` and `next`, exported
-for `etcd_test.go` as `StartEtcd` and `Next`. `docs/DESIGN.md` is why each
-part is as it is, `CHANGES.md` what changed, release by release, and
-`docs/INVARIANTS.md` what the package promises and the tests that guard
-each promise; `scripts/` checks that map and runs mutation testing, whose
-equivalent mutants are listed in `testdata/mutation/equivalent.txt`.
+for `etcd_test.go` as `StartEtcd` and `Next`; `readme_test.go` is the
+README's program, `main` named `Example`, which `TestReadme`
+(`readme_doc_test.go`) finds in README.md, and runs but for `main` against
+an etcd of its own, so a change to one is made to both. `docs/DESIGN.md`
+is why each part is as it is, `CHANGES.md` what changed, release by
+release, and `docs/INVARIANTS.md` what the package promises and the tests
+that guard each promise; `scripts/` checks that map and runs mutation
+testing, whose equivalent mutants are listed in
+`testdata/mutation/equivalent.txt`.
 
 ## Working rules
 

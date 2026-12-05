@@ -35,8 +35,22 @@ between the read and the write is judged too: `Register` fails with
 that was replaced, and comes back to etcd after losing its lease, stops
 registering when it finds a newer one there, rather than take the name
 back. proc's peers that have seen the newer incarnation refuse links from
-the older one too. Incarnations must therefore grow with each start: with
-proc's default, the start time, the hosts' clocks must agree.
+the older one too.
+
+## Incarnations and the hosts' clocks
+
+An incarnation is only as good as its order: etcd keeps the newer record,
+and proc's peers the newer links. proc's default is the start time in Unix
+nanoseconds, which grows within a program, and across hosts only as far
+as their clocks agree. A node that restarts on a host whose clock is
+behind the old one's, by more than the time between the two starts, comes
+up with the smaller incarnation. While the old one's record is there,
+until its withdraw or, had it died, its TTL, `Register` fails with
+`ErrSuperseded`. Once it is gone, the new one registers, and peers that
+met the old one refuse its links for as long as they run, as proc never
+lifts that fence. Hosts whose clocks agree to within a restart, as NTP
+keeps them, need nothing more; otherwise `Config.Incarnation` takes a
+number the application makes grow with each start.
 
 ## What the API keeps
 

@@ -16,7 +16,7 @@ deleted; git keeps it.
 
 ## Status
 
-Phases 0 to 3 are done (2026-12-06). The repository is on GitHub, and
+Phases 0 to 4 are done (2026-12-06). The repository is on GitHub, and
 braid.services serves its path. The import brought v0.17.0's thirteen
 tests of `etcd.go`, which pass against proc v0.1.0 and etcd v3.7.4. The
 safety net: `docs/INVARIANTS.md` maps the package's promises to their
@@ -29,8 +29,10 @@ The audit: `Register` takes the node's ID, address and metadata (D9);
 `Members` and `alive`'s three-quarters check are gone, and
 `docs/DESIGN.md` says why, and why each identifier left stays; the bugs
 v0.17.0 let through are fixed, each with a test and a section of the
-map; and `CHANGES.md` says how to move from v0.17.0. Phase 4, the
-documentation, is next.
+map; and `CHANGES.md` says how to move from v0.17.0. The documentation:
+the README's program is one `TestReadme` runs against an etcd of its own,
+the package's doc and `docs/DESIGN.md` say what the code does, and the
+site's Cluster page links the module. Phase 5, the release, is next.
 
 ## Decisions
 
