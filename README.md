@@ -17,10 +17,9 @@ go get braid.services/etcd
 
 Go 1.27.1 or later, as for proc, and etcd v3.
 
-**Pre-1.0.** No version is tagged yet. Until 1.0 a minor release may
-change the API and the records; [CHANGES.md](CHANGES.md) says what
-changed and how to move, from floatdrop/grpcproc v0.17.0's `etcd` module
-included.
+**Pre-1.0.** Until 1.0 a minor release may change the API and the
+records; [CHANGES.md](CHANGES.md) says what changed and how to move, from
+floatdrop/grpcproc v0.17.0's `etcd` module included.
 
 ## Example
 

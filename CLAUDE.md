@@ -8,11 +8,7 @@ alive, peers resolve its address from there, and when the lease ends
 every node that watches the cluster drops its links to it.
 
 The code came from floatdrop/grpcproc v0.17.0's etcd module, which is
-frozen: nothing is fixed there. [`PLAN.md`](PLAN.md) is the plan.
-Its decisions are settled; its phases say what comes next and when each is
-done. Read it before starting work, and keep it current: an open question
-that is settled moves into the decisions table, and a phase's step that
-changes is changed there first.
+frozen: nothing is fixed there.
 
 The package is `etcd.go`: `Cluster`, `New` and its options, `Register`
 (over `publish`, `claim`, `revoke`, `keep` and `alive`), `Resolve`, and
@@ -27,10 +23,10 @@ README's program, `main` named `Example`, which `TestReadme`
 (`readme_doc_test.go`) finds in README.md, and runs but for `main` against
 an etcd of its own, so a change to one is made to both. `docs/DESIGN.md`
 is why each part is as it is, `CHANGES.md` what changed, release by
-release, and `docs/INVARIANTS.md` what the package promises and the tests
-that guard each promise; `scripts/` checks that map and runs mutation
-testing, whose equivalent mutants are listed in
-`testdata/mutation/equivalent.txt`.
+release, `RELEASING.md` how a release is made, and `docs/INVARIANTS.md`
+what the package promises and the tests that guard each promise;
+`scripts/` checks that map and runs mutation testing, whose equivalent
+mutants are listed in `testdata/mutation/equivalent.txt`.
 
 ## Working rules
 
@@ -43,9 +39,9 @@ testing, whose equivalent mutants are listed in
   `slices.Contains`, `slices.SortFunc`, `maps.Keys`, `cmp.Or`, `errors.Join`,
   `sync.OnceValue`. If a builtin or stdlib function does it, call it.
 - **Dependencies are the standard library, braid.services/proc and etcd's
-  client**, with the API module it requires, for etcd's errors (D4); for
-  the tests, etcd's server, and the gRPC and protobuf that proc's API
-  takes. What procetcd needs of proc is changed in proc, in
+  client**, with the API module it requires, for etcd's errors; for the
+  tests, etcd's server, and the gRPC and protobuf that proc's API takes.
+  What procetcd needs of proc is changed in proc, in
   github.com/braid-services/proc, not worked around here.
 - **Names seen from Go say `procetcd`**: the package, and error prefixes
   `procetcd: `.
@@ -153,12 +149,12 @@ fails without it. The rules most easily broken:
 - **A real etcd per test.** `startEtcd` runs one in the test process, on
   free ports, in `t.TempDir()`. Leases run on etcd's clock and real
   sockets, so there is no `testing/synctest`: a test waits for what it
-  expects with a deadline, and polls etcd where nothing tells it (D7).
-  Every test runs in parallel with the others, each with its etcd, and a
-  test that waits for `keep` to notice a revoked lease gives its lease a
-  TTL of 3s, as `keep` hears of it at the next keepalive, a third of the
-  TTL, and keepalives the client sends on its 500ms tick come well within
-  its deadline, the TTL.
+  expects with a deadline, and polls etcd where nothing tells it. Every
+  test runs in parallel with the others, each with its etcd, and a test
+  that waits for `keep` to notice a revoked lease gives its lease a TTL of
+  3s, as `keep` hears of it at the next keepalive, a third of the TTL, and
+  keepalives the client sends on its 500ms tick come well within its
+  deadline, the TTL.
 - **An unreachable etcd is a cut proxy.** `internal_test.go`'s `proxy`
   stands between a client and its etcd, and `cut` closes its connections
   and refuses new ones until `restore`: the keepalives go unanswered, as

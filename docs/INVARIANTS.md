@@ -304,6 +304,6 @@ as proc's `Membership` asks.
 
 ## What this map leaves open
 
-- **Log records**, which are not part of what the package promises,
-  though tests check that a withdraw logs nothing, and that a closed
-  client is not logged as a lease lost.
+- **Log records**, which are not part of what the package promises, though
+  tests check that withdrawing a kept lease logs nothing, and that a
+  closed client is not logged as a lease lost.

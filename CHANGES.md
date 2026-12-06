@@ -4,7 +4,7 @@ Each release says what broke and how to move, what was added, and what was
 fixed. A change to the records under `<prefix>/nodes/` says whether nodes
 of the last release and the new one can share a prefix.
 
-## v0.1.0 (unreleased)
+## v0.1.0 (2026-12-06)
 
 The first release of `braid.services/etcd`: a braid.services/proc
 cluster's membership in etcd. A node registers under a lease it keeps
@@ -27,10 +27,10 @@ and [docs/INVARIANTS.md](docs/INVARIANTS.md) what the package promises.
 The package is `github.com/floatdrop/grpcproc/etcd` at v0.17.0, the
 release that goes with grpcproc v0.17.0, moved onto proc. To move:
 
-- **Imports.** `braid.services/etcd` is
-  `github.com/floatdrop/grpcproc/etcd`, its package `procetcd` is
-  `grpcprocetcd`, and its errors say `procetcd: `. braid.services/proc is
-  grpcproc, whose own moves
+- **Imports.** Import `braid.services/etcd` where you imported
+  `github.com/floatdrop/grpcproc/etcd`; its package is `procetcd`, where
+  it was `grpcprocetcd`, and its errors say `procetcd: `.
+  braid.services/proc replaces grpcproc, whose own moves
   [its notes](https://github.com/braid-services/proc/blob/v0.1.0/CHANGES.md)
   list.
 - **The application registers its node.** proc has no `Registrar`,
@@ -42,7 +42,8 @@ release that goes with grpcproc v0.17.0, moved onto proc. To move:
 - **Global names are gone**, with `Cluster.Names`: proc's `Names` looks a
   name up and no more, so `Config.Names` stays unset for an etcd cluster.
 - **`Members` is gone.** `Node.Members` lists the nodes the `Cluster`
-  reported, with their metadata.
+  reported, with their metadata, and `Cluster.Resolve(ctx, name)` gives
+  a node's address, which proc's `Member` does not hold.
 - **The records are v0.17.0's**, `<prefix>/nodes/<name>` holding
   `{"name","incarnation","addr","metadata"}`, but proc's nodes and
   grpcproc's do not share a cluster, as proc's notes say: give the braid

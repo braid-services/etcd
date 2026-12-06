@@ -368,13 +368,14 @@ func (c *Cluster) alive(ctx context.Context, lease clientv3.LeaseID) error {
 
 // Watch reports every registered node as up, then follows the prefix: a new
 // or replaced key is a member up, a deleted one (a withdrawn or expired
-// lease) a member down. If the watch breaks (etcd restarted, its history
-// compacted), it lists the members again, every retry interval until that
-// works, and reports what changed in between: a node gone, or of another
-// incarnation, down; a node whose record was put since, up. A record that
-// cannot be read, or that names another node than its key, is skipped, and
-// a node whose record becomes one is reported down. Once the etcd client is
-// closed it lists nothing again, and closes the channel when ctx is done.
+// lease) a member down. If the watch breaks (its history compacted, say: the
+// client resumes it through a reconnect), it lists the members again, every
+// retry interval until that works, and reports what changed in between: a
+// node gone, or of another incarnation, down; a node whose record was put
+// since, up. A record that cannot be read, or that names another node than
+// its key, is skipped, and a node whose record becomes one is reported down.
+// Once the etcd client is closed it lists nothing again, and closes the
+// channel when ctx is done.
 func (c *Cluster) Watch(ctx context.Context) (<-chan proc.MemberEvent, error) {
 	known, rev, err := c.list(ctx)
 	if err != nil {
