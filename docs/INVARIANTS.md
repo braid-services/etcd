@@ -69,9 +69,10 @@ incarnation's: the withdraw has nothing to revoke.
 ## I03 A lost lease is registered again
 
 When the lease is lost (I04), `keep` registers the node again under a new
-lease, every retry interval, through failures, until that works, the
-withdraw comes, a newer incarnation is registered (I02), or the client is
-closed (I15), and keeps the new lease, which the withdraw then revokes.
+lease after the retry interval, and again after each try that fails, until
+one works, the withdraw comes, a newer incarnation is registered (I02), or
+the client is closed (I15), and keeps the new lease, which the withdraw
+then revokes.
 
 - **Enforced by:** `keep`'s inner loop
 - **Guards:** TestLostLeaseRegistersAgain,
@@ -164,12 +165,12 @@ up reports nothing.
 
 ## I07 A broken watch lists again and reports what changed
 
-When the watch breaks, `follow` lists the nodes again every retry
-interval until a list works. It judges the list against what it reported
-so far, the watch's puts and deletes included: it reports down each node
-known that is gone or of another incarnation, then up each listed whose
-record was put since, as the watch would have, and watches from that
-list's revision.
+When the watch breaks, `follow` lists the nodes again after the retry
+interval, and again after each list that fails. It judges the list against
+what it reported so far, the watch's puts and deletes included: it reports
+down each node known that is gone or of another incarnation, then up each
+listed whose record was put since, as the watch would have, and watches
+from that list's revision.
 
 - **Enforced by:** `follow`'s second loop, and `known`, which the watch's
   events keep, with each record's revision (`listed`)

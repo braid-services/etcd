@@ -105,14 +105,14 @@ the key's revision (`claim`), which refuses with `ErrSuperseded` while a
 newer incarnation's record is there. `keep` keeps the lease alive
 (`alive`, until clientv3 closes the keepalive channel); a lease lost,
 because etcd let it end or answered no keepalive for the TTL it granted,
-is registered again every retry interval (`WithRetry`, 1s), until that
-works, until the withdraw, until a newer incarnation is found
-registered, or until the client is closed (`closed`); meanwhile `keep`
-holds the lease lost, which etcd may hold yet. The withdraw stops `keep`,
-waits for it until its ctx is done, and revokes the lease `keep` holds,
-which deletes the key, taking a lease etcd ended already as revoked; it
-lets the lease go only once it is revoked, so a withdraw that failed can
-be called again.
+is registered again after the retry interval (`WithRetry`, 1s), and again
+after each try that fails, until one works, until the withdraw, until a
+newer incarnation is found registered, or until the client is closed
+(`closed`); meanwhile `keep` holds the lease lost, which etcd may hold
+yet. The withdraw stops `keep`, waits for it until its ctx is done, and
+revokes the lease `keep` holds, which deletes the key, taking a lease etcd
+ended already as revoked; it lets the lease go only once it is revoked, so
+a withdraw that failed can be called again.
 
 **Membership is a list, then a watch.** `Watch` lists the prefix and
 reports each node up, then watches it from the next revision: a put is a
@@ -120,12 +120,13 @@ member up, and a delete of a node reported up (`known`) a member down as
 it was reported. Members are known by their key's name, and `decode`
 refuses a record that names another node; a node whose record is
 overwritten with one it refuses is reported down. A watch that breaks is
-followed by a list every retry interval until one works, whose difference
-from what was known is reported, a node gone or of another incarnation
-down, a node whose record was put since up (`known` keeps each record's
-revision), then a watch from that list's revision. Each send gives up when
-the watch's ctx is done; once the client is closed, the watch lists
-nothing again and waits for its ctx. `Resolve` reads the node's key.
+followed by a list after the retry interval, and another after each that
+fails, whose difference from what was known is reported, a node gone or of
+another incarnation down, a node whose record was put since up (`known`
+keeps each record's revision), then a watch from that list's revision.
+Each send gives up when the watch's ctx is done; once the client is
+closed, the watch lists nothing again and waits for its ctx. `Resolve`
+reads the node's key.
 
 ## Invariants that are easy to break
 

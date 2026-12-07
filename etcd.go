@@ -209,12 +209,12 @@ func (c *Cluster) list(ctx context.Context) (map[string]listed, int64, error) {
 // and withdraw after its Stop, as proc publishes nothing itself. It refuses
 // a node without a name or an address, and a name, address or metadata that
 // is not valid UTF-8. If the lease is lost (etcd let it end, or answered no
-// keepalive in time), it registers again, every retry interval, until that
-// works or withdraw is called, until it finds a newer incarnation of the
-// node registered, an instance that was replaced not taking the name back,
-// or until the etcd client is closed. It fails with ErrSuperseded while one
-// is registered, until that one's lease ends; the same incarnation replaces
-// its own record.
+// keepalive in time), it registers again after the retry interval, and again
+// after each try that fails, until one works or withdraw is called, until it
+// finds a newer incarnation of the node registered, an instance that was
+// replaced not taking the name back, or until the etcd client is closed. It
+// fails with ErrSuperseded while one is registered, until that one's lease
+// ends; the same incarnation replaces its own record.
 //
 // withdraw revokes the lease, which removes the key at once, and takes a
 // lease etcd ended already as revoked. It waits for the lease's keeping to
@@ -369,13 +369,13 @@ func (c *Cluster) alive(ctx context.Context, lease clientv3.LeaseID) error {
 // Watch reports every registered node as up, then follows the prefix: a new
 // or replaced key is a member up, a deleted one (a withdrawn or expired
 // lease) a member down. If the watch breaks (its history compacted, say: the
-// client resumes it through a reconnect), it lists the members again, every
-// retry interval until that works, and reports what changed in between: a
-// node gone, or of another incarnation, down; a node whose record was put
-// since, up. A record that cannot be read, or that names another node than
-// its key, is skipped, and a node whose record becomes one is reported down.
-// Once the etcd client is closed it lists nothing again, and closes the
-// channel when ctx is done.
+// client resumes it through a reconnect), it lists the members again after
+// the retry interval, and again after each list that fails, and reports what
+// changed in between: a node gone, or of another incarnation, down; a node
+// whose record was put since, up. A record that cannot be read, or that
+// names another node than its key, is skipped, and a node whose record
+// becomes one is reported down. Once the etcd client is closed it lists
+// nothing again, and closes the channel when ctx is done.
 func (c *Cluster) Watch(ctx context.Context) (<-chan proc.MemberEvent, error) {
 	known, rev, err := c.list(ctx)
 	if err != nil {
