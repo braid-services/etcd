@@ -4,6 +4,32 @@ Each release says what broke and how to move, what was added, and what was
 fixed. A change to the records under `<prefix>/nodes/` says whether nodes
 of the last release and the new one can share a prefix.
 
+## v0.2.0 (2026-12-08)
+
+For braid.services/proc v0.2.0, whose `Hooks` is a struct of funcs. The
+API and the records under `<prefix>/nodes/` are v0.1.0's: nodes of v0.1.0
+and v0.2.0 share a prefix.
+
+```sh
+go get braid.services/etcd@v0.2.0
+```
+
+### Breaking
+
+- Requires braid.services/proc v0.2.1. proc v0.2.0 made `Hooks` a struct of funcs
+  and removed `NopHooks` and `JoinHooks`: code that implements proc's
+  `Hooks`, or uses either, moves as
+  [proc's notes](https://github.com/braid-services/proc/blob/v0.2.0/CHANGES.md#v020-2026-12-08)
+  say.
+
+### Fixed
+
+- `Register`'s and `Watch`'s docs said a lost lease is registered again,
+  and a broken watch listed again, every retry interval until that works.
+  They try again after the retry interval, and after each try that
+  fails; a try waits as long as etcd's client does, which is until etcd
+  answers.
+
 ## v0.1.0 (2026-12-06)
 
 The first release of `braid.services/etcd`: a braid.services/proc
