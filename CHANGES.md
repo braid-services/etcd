@@ -4,6 +4,28 @@ Each release says what broke and how to move, what was added, and what was
 fixed. A change to the records under `<prefix>/nodes/` says whether nodes
 of the last release and the new one can share a prefix.
 
+## v0.4.0 (2026-12-10)
+
+For braid.services/proc v0.4.1, whose wire is v0.4.0's: a cluster moves
+to it all at once. The API and the records under `<prefix>/nodes/` are
+v0.2.0's, yet nodes of v0.2.0 and v0.4.0 share no prefix: they find each
+other there, and their links are refused. A v0.4 cluster of its own
+registers under a prefix of its own. From this release, etcd's minor
+version is proc's, and there is no v0.3.
+
+```sh
+go get braid.services/etcd@v0.4.0
+```
+
+### Breaking
+
+- Requires braid.services/proc v0.4.1. proc v0.4.0 changed the wire: a
+  node of proc v0.4 and one of an earlier release refuse each other's
+  links. Stop the cluster and start it again on v0.4, or start v0.4
+  nodes as a cluster of their own and move the work to it, as [proc's
+  notes](https://github.com/braid-services/proc/blob/v0.4.0/CHANGES.md#v040-2026-12-10)
+  say.
+
 ## v0.2.0 (2026-12-08)
 
 For braid.services/proc v0.2.0, whose `Hooks` is a struct of funcs. The
