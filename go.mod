@@ -3,7 +3,7 @@ module braid.services/etcd
 go 1.27.1
 
 require (
-	braid.services/proc v0.4.2
+	braid.services/proc v0.4.3
 	go.etcd.io/etcd/api/v3 v3.7.4
 	go.etcd.io/etcd/client/v3 v3.7.4
 	go.etcd.io/etcd/server/v3 v3.7.4
