@@ -165,6 +165,8 @@ newer one's.
 
 ## Documentation
 
+- The guide on braid.services:
+  [membership in etcd](https://braid.services/docs/membership).
 - [pkg.go.dev/braid.services/etcd](https://pkg.go.dev/braid.services/etcd):
   the API, each identifier with its contract.
 - [docs/DESIGN.md](docs/DESIGN.md): why each part is as it is, and what was
