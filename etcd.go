@@ -41,6 +41,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
@@ -96,7 +97,7 @@ type Cluster struct {
 	ttl     int64
 	retry   time.Duration
 	log     *slog.Logger
-	closed  <-chan struct{} // closed with the client New was given; nil, never
+	closed  <-chan struct{} // closed with the client New was given
 }
 
 var (
@@ -106,17 +107,14 @@ var (
 
 // New returns a Cluster keeping its keys under prefix.
 func New(cli *clientv3.Client, prefix string, opts ...Option) *Cluster {
-	c := newCluster(cli, cli, cli, prefix, opts...)
-	c.closed = cli.Ctx().Done()
-	return c
-}
-
-func newCluster(kv clientv3.KV, lease clientv3.Lease, watcher clientv3.Watcher, prefix string, opts ...Option) *Cluster {
 	c := &Cluster{
-		kv: kv, lease: lease, watcher: watcher,
-		prefix: strings.TrimSuffix(prefix, "/") + "/nodes/",
-		ttl:    10,
-		retry:  time.Second,
+		kv:      cli,
+		lease:   cli,
+		watcher: cli,
+		closed:  cli.Ctx().Done(),
+		prefix:  strings.TrimSuffix(prefix, "/") + "/nodes/",
+		ttl:     10,
+		retry:   time.Second,
 	}
 	for _, o := range opts {
 		o(c)
@@ -147,10 +145,6 @@ func decode(name string, value []byte) (record, error) {
 	return r, nil
 }
 
-func (r record) member() proc.Member {
-	return proc.Member{Name: r.Name, Incarnation: r.Incarnation, Metadata: r.Metadata}
-}
-
 // listed is a member and the revisions at which its key was created and last put.
 type listed struct {
 	member  proc.Member
@@ -158,7 +152,17 @@ type listed struct {
 	created int64 // the key's CreateRevision
 }
 
-// isClosed reports whether ch is closed; a nil ch never is.
+func (c *Cluster) readMember(name string, kv *mvccpb.KeyValue) (listed, bool) {
+	r, err := decode(name, kv.Value)
+	if err != nil {
+		c.log.Warn("skipping member", "key", string(kv.Key), "err", err)
+		return listed{}, false
+	}
+	m := proc.Member{Name: r.Name, Incarnation: r.Incarnation, Metadata: r.Metadata}
+	return listed{m, kv.ModRevision, kv.CreateRevision}, true
+}
+
+// isClosed reports whether ch is closed.
 func isClosed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
@@ -196,12 +200,9 @@ func (c *Cluster) list(ctx context.Context) (map[string]listed, int64, error) {
 	known := make(map[string]listed, len(resp.Kvs))
 	for _, kv := range resp.Kvs {
 		name := strings.TrimPrefix(string(kv.Key), c.prefix)
-		r, err := decode(name, kv.Value)
-		if err != nil {
-			c.log.Warn("skipping member", "key", string(kv.Key), "err", err)
-			continue
+		if l, ok := c.readMember(name, kv); ok {
+			known[name] = l
 		}
-		known[name] = listed{r.member(), kv.ModRevision, kv.CreateRevision}
 	}
 	return known, resp.Header.Revision, nil
 }
@@ -421,22 +422,55 @@ func (c *Cluster) Watch(ctx context.Context) (<-chan proc.MemberEvent, error) {
 	return out, nil
 }
 
-func (c *Cluster) follow(ctx context.Context, known map[string]listed, rev int64, out chan<- proc.MemberEvent) {
+// apply updates known and returns the event to report, if any.
+func (c *Cluster) apply(known map[string]listed, ev *clientv3.Event) (proc.MemberEvent, bool) {
+	name := strings.TrimPrefix(string(ev.Kv.Key), c.prefix)
+	if ev.Type == clientv3.EventTypePut {
+		if l, ok := c.readMember(name, ev.Kv); ok {
+			known[name] = l
+			return proc.MemberEvent{Member: l.member, Up: true}, true
+		}
+	}
+	// A node whose record no longer reads has left, as a list would find.
+	old, ok := known[name]
+	delete(known, name)
+	return proc.MemberEvent{Member: old.member}, ok
+}
+
+func (c *Cluster) follow(ctx context.Context, now map[string]listed, rev int64, out chan<- proc.MemberEvent) {
 	defer close(out)
-	emit := func(m proc.Member, up bool) bool {
+	emit := func(ev proc.MemberEvent) bool {
 		select {
-		case out <- proc.MemberEvent{Member: m, Up: up}:
+		case out <- ev:
 			return true
 		case <-ctx.Done():
 			return false
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(known)) {
-		if !emit(known[name].member, true) {
-			return
-		}
-	}
+	var known map[string]listed
 	for {
+		// The first list has no known members to compare against.
+		for _, name := range slices.Sorted(maps.Keys(known)) {
+			old := known[name]
+			cur, ok := now[name]
+			if !ok || cur.created != old.created || cur.member.Incarnation != old.member.Incarnation {
+				if !emit(proc.MemberEvent{Member: old.member}) {
+					return
+				}
+			}
+		}
+		// What the watch would have reported up: every record put since.
+		for _, name := range slices.Sorted(maps.Keys(now)) {
+			old, ok := known[name]
+			cur := now[name]
+			if !ok || cur.rev != old.rev {
+				if !emit(proc.MemberEvent{Member: cur.member, Up: true}) {
+					return
+				}
+			}
+		}
+		known = now
+
 		for resp := range c.watcher.Watch(clientv3.WithRequireLeader(ctx), c.prefix,
 			clientv3.WithPrefix(), clientv3.WithRev(rev+1)) {
 			if err := resp.Err(); err != nil {
@@ -444,33 +478,7 @@ func (c *Cluster) follow(ctx context.Context, known map[string]listed, rev int64
 				break
 			}
 			for _, ev := range resp.Events {
-				name := strings.TrimPrefix(string(ev.Kv.Key), c.prefix)
-				if ev.Type == clientv3.EventTypePut {
-					r, err := decode(name, ev.Kv.Value)
-					if err != nil {
-						c.log.Warn("skipping member", "key", string(ev.Kv.Key), "err", err)
-						// A node whose record no longer reads has left, as a
-						// list would find.
-						if l, ok := known[name]; ok {
-							delete(known, name)
-							if !emit(l.member, false) {
-								return
-							}
-						}
-						continue
-					}
-					known[name] = listed{r.member(), ev.Kv.ModRevision, ev.Kv.CreateRevision}
-					if !emit(known[name].member, true) {
-						return
-					}
-					continue
-				}
-				l, ok := known[name]
-				if !ok {
-					continue // never reported up, or reported down already
-				}
-				delete(known, name)
-				if !emit(l.member, false) {
+				if change, ok := c.apply(known, ev); ok && !emit(change) {
 					return
 				}
 			}
@@ -486,29 +494,12 @@ func (c *Cluster) follow(ctx context.Context, known map[string]listed, rev int64
 				return
 			case <-time.After(c.retry):
 			}
-			now, nrev, err := c.list(ctx)
-			if err != nil {
-				c.log.Warn("listing members failed", "err", err)
-				continue
+			var err error
+			now, rev, err = c.list(ctx)
+			if err == nil {
+				break
 			}
-			for _, name := range slices.Sorted(maps.Keys(known)) {
-				old := known[name]
-				if l, ok := now[name]; !ok || l.created != old.created || l.member.Incarnation != old.member.Incarnation {
-					if !emit(old.member, false) {
-						return
-					}
-				}
-			}
-			// What the watch would have reported up: every record put since.
-			for _, name := range slices.Sorted(maps.Keys(now)) {
-				if l, ok := known[name]; !ok || l.rev != now[name].rev {
-					if !emit(now[name].member, true) {
-						return
-					}
-				}
-			}
-			known, rev = now, nrev
-			break
+			c.log.Warn("listing members failed", "err", err)
 		}
 	}
 }
