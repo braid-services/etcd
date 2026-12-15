@@ -53,6 +53,8 @@ var (
 	// ErrSuperseded is returned by Register when a newer incarnation of the
 	// node is registered.
 	ErrSuperseded = errors.New("procetcd: a newer incarnation is registered")
+
+	errReplaced = errors.New("procetcd: another registration holds the same incarnation")
 )
 
 // Option configures New.
@@ -149,11 +151,11 @@ func (r record) member() proc.Member {
 	return proc.Member{Name: r.Name, Incarnation: r.Incarnation, Metadata: r.Metadata}
 }
 
-// listed is a member as a list or a watch found it, and the revision its
-// record was put at.
+// listed is a member and the revisions at which its key was created and last put.
 type listed struct {
-	member proc.Member
-	rev    int64 // the record's ModRevision
+	member  proc.Member
+	rev     int64 // the record's ModRevision
+	created int64 // the key's CreateRevision
 }
 
 // isClosed reports whether ch is closed; a nil ch never is.
@@ -199,9 +201,17 @@ func (c *Cluster) list(ctx context.Context) (map[string]listed, int64, error) {
 			c.log.Warn("skipping member", "key", string(kv.Key), "err", err)
 			continue
 		}
-		known[name] = listed{r.member(), kv.ModRevision}
+		known[name] = listed{r.member(), kv.ModRevision, kv.CreateRevision}
 	}
 	return known, resp.Header.Revision, nil
+}
+
+// Only keep changes a registration after Register returns, until it closes done.
+type registration struct {
+	id      proc.NodeID
+	value   []byte
+	lease   clientv3.LeaseID
+	pending clientv3.LeaseID // a put whose reply and cleanup both failed
 }
 
 // Register publishes node id, at addr, with metadata, under a lease and
@@ -211,17 +221,16 @@ func (c *Cluster) list(ctx context.Context) (map[string]listed, int64, error) {
 // is not valid UTF-8. If the lease is lost (etcd let it end, or answered no
 // keepalive in time), it registers again after the retry interval, and again
 // after each try that fails, until one works or withdraw is called, until it
-// finds a newer incarnation of the node registered, an instance that was
-// replaced not taking the name back, or until the etcd client is closed. It
-// fails with ErrSuperseded while one is registered, until that one's lease
-// ends; the same incarnation replaces its own record.
+// finds another registration of the same or a newer incarnation, or until
+// the etcd client is closed. Register itself replaces a record of the same
+// incarnation and fails with ErrSuperseded while a newer one is registered.
 //
-// withdraw revokes the lease, which removes the key at once, and takes a
-// lease etcd ended already as revoked. It waits for the lease's keeping to
-// stop no longer than its ctx. One that fails may be called again, and once
-// one has returned nil, the next does nothing; if none does, the lease ends
-// by itself within the TTL, as it does once the etcd client is closed,
-// after which a withdraw with a lease to revoke fails.
+// withdraw stops the keeper and revokes each lease that may hold the key,
+// including one whose put etcd did not answer. A lease etcd ended already
+// counts as revoked. It waits no longer than its ctx. One that fails may
+// be called again, and once one has returned nil, the next does nothing.
+// Closing the client leaves the leases to expire by themselves, and a
+// withdraw with a lease to revoke then fails.
 func (c *Cluster) Register(ctx context.Context, id proc.NodeID, addr string, metadata map[string]string) (withdraw func(context.Context) error, err error) {
 	if id.Name == "" {
 		return nil, errors.New("procetcd: register: the node has no name")
@@ -233,61 +242,75 @@ func (c *Cluster) Register(ctx context.Context, id proc.NodeID, addr string, met
 	if err != nil {
 		return nil, fmt.Errorf("procetcd: register %v: %w", id, err)
 	}
-	lid, err := c.publish(ctx, id, value)
-	if err != nil {
+	r := &registration{id: id, value: value}
+	if err := c.publish(ctx, r); err != nil {
 		return nil, err
 	}
-	lease := &atomic.Int64{}
-	lease.Store(int64(lid))
 	kctx, stop := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go c.keep(kctx, id, value, lease, done)
+	go c.keep(kctx, r, done)
+	var withdrawn atomic.Bool
 	return func(ctx context.Context) error {
+		if withdrawn.Load() {
+			return nil
+		}
 		stop()
 		select {
 		case <-done:
 		case <-ctx.Done():
-			// keep is still cleaning up after etcd went out of reach; the
-			// lease expires by itself.
-			return fmt.Errorf("procetcd: withdraw %v: %w", id, ctx.Err())
+			if !isClosed(done) {
+				return fmt.Errorf("procetcd: withdraw %v: %w", id, ctx.Err())
+			}
 		}
-		lid := lease.Load()
-		if lid == 0 {
-			return nil // superseded, between leases, or withdrawn already
+		for _, lease := range [...]clientv3.LeaseID{r.pending, r.lease} {
+			if err := c.revoke(ctx, lease); err != nil {
+				return fmt.Errorf("procetcd: withdraw %v: %w", id, err)
+			}
 		}
-		// A lease etcd ended already took the key with it.
-		if _, err := c.lease.Revoke(ctx, clientv3.LeaseID(lid)); err != nil && !errors.Is(err, rpctypes.ErrLeaseNotFound) {
-			return fmt.Errorf("procetcd: withdraw %v: %w", id, err)
-		}
-		lease.Store(0)
+		withdrawn.Store(true)
 		return nil
 	}, nil
 }
 
-func (c *Cluster) publish(ctx context.Context, id proc.NodeID, value []byte) (clientv3.LeaseID, error) {
+func (c *Cluster) publish(ctx context.Context, r *registration) error {
+	// Settle an uncertain put before risking another.
+	if err := c.revoke(ctx, r.pending); err != nil {
+		return err
+	}
+	r.pending = 0
 	grant, err := c.lease.Grant(ctx, c.ttl)
 	if err != nil {
-		return 0, fmt.Errorf("procetcd: register %v: %w", id, err)
+		return fmt.Errorf("procetcd: register %v: %w", r.id, err)
 	}
-	if err := c.claim(ctx, id, value, grant.ID); err != nil {
-		c.revoke(ctx, grant.ID)
-		return 0, err
+	if err := c.claim(ctx, r, grant.ID); err != nil {
+		if r.lease != 0 { // Only keep may clean up beyond its caller's deadline.
+			ctx = context.WithoutCancel(ctx)
+		}
+		ctx, cancel := context.WithTimeout(ctx, time.Duration(c.ttl)*time.Second)
+		defer cancel()
+		if c.revoke(ctx, grant.ID) == nil {
+			r.pending = 0
+		}
+		return err
 	}
-	return grant.ID, nil
+	r.lease = grant.ID
+	return nil
 }
 
-// revoke revokes a lease nothing is published under, waiting at most its
-// TTL: etcd may be out of reach, and the lease expires by itself by then.
-func (c *Cluster) revoke(ctx context.Context, lease clientv3.LeaseID) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(c.ttl)*time.Second)
-	defer cancel()
-	_, _ = c.lease.Revoke(ctx, lease)
+func (c *Cluster) revoke(ctx context.Context, lease clientv3.LeaseID) error {
+	if lease == 0 {
+		return nil
+	}
+	_, err := c.lease.Revoke(ctx, lease)
+	if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+		return nil // etcd already took the key with it
+	}
+	return err
 }
 
-// claim puts id's record under lease, unless a newer incarnation's is
-// there. It compares and swaps, so that a registration that comes in between
-// is judged too.
-func (c *Cluster) claim(ctx context.Context, id proc.NodeID, value []byte, lease clientv3.LeaseID) error {
+// claim compares and swaps, so a registration that comes between is judged too.
+func (c *Cluster) claim(ctx context.Context, reg *registration, lease clientv3.LeaseID) error {
+	id := reg.id
 	key := c.key(id.Name)
 	for {
 		resp, err := c.kv.Get(ctx, key)
@@ -297,16 +320,22 @@ func (c *Cluster) claim(ctx context.Context, id proc.NodeID, value []byte, lease
 		var rev int64 // an absent key's ModRevision compares as 0
 		if len(resp.Kvs) > 0 {
 			kv := resp.Kvs[0]
-			if r, err := decode(id.Name, kv.Value); err == nil && r.Incarnation > id.Incarnation {
-				return fmt.Errorf("%w: %v, and this node is %v", ErrSuperseded,
-					proc.NodeID{Name: id.Name, Incarnation: r.Incarnation}, id)
+			if r, err := decode(id.Name, kv.Value); err == nil {
+				if r.Incarnation > id.Incarnation {
+					return fmt.Errorf("%w: %v, and this node is %v", ErrSuperseded,
+						proc.NodeID{Name: id.Name, Incarnation: r.Incarnation}, id)
+				}
+				if reg.lease != 0 && r.Incarnation == id.Incarnation && kv.Lease != int64(reg.lease) {
+					return errReplaced
+				}
 			}
 			rev = kv.ModRevision
 		}
 		unchanged := clientv3.Compare(clientv3.ModRevision(key), "=", rev)
-		put := clientv3.OpPut(key, string(value), clientv3.WithLease(lease))
+		put := clientv3.OpPut(key, string(reg.value), clientv3.WithLease(lease))
 		txn, err := c.kv.Txn(ctx).If(unchanged).Then(put).Commit()
 		if err != nil {
+			reg.pending = lease // etcd may have committed the put
 			return fmt.Errorf("procetcd: register %v: %w", id, err)
 		}
 		if txn.Succeeded {
@@ -315,13 +344,12 @@ func (c *Cluster) claim(ctx context.Context, id proc.NodeID, value []byte, lease
 	}
 }
 
-// keep keeps the lease alive until ctx is done, registering again when it
-// is lost, until a newer incarnation of id is registered or the client is
-// closed.
-func (c *Cluster) keep(ctx context.Context, id proc.NodeID, value []byte, lease *atomic.Int64, done chan<- struct{}) {
+// keep registers again on losing a lease, unless the registration was replaced.
+func (c *Cluster) keep(ctx context.Context, r *registration, done chan<- struct{}) {
 	defer close(done)
+	id := r.id
 	for {
-		err := c.alive(ctx, clientv3.LeaseID(lease.Load()))
+		err := c.alive(ctx, r.lease)
 		// Not lost when the withdraw or the client's Close ended it.
 		if ctx.Err() == nil && !isClosed(c.closed) {
 			c.log.Warn("lease lost", "node", id.String(), "err", err)
@@ -337,14 +365,13 @@ func (c *Cluster) keep(ctx context.Context, id proc.NodeID, value []byte, lease 
 				return
 			case <-time.After(c.retry):
 			}
-			lid, err := c.publish(ctx, id, value)
+			err := c.publish(ctx, r)
 			if err == nil {
-				lease.Store(int64(lid))
 				break
 			}
-			if errors.Is(err, ErrSuperseded) {
-				c.log.Error("replaced by a newer incarnation, not registering again", "node", id.String(), "err", err)
-				lease.Store(0) // the key is the newer incarnation's
+			if errors.Is(err, ErrSuperseded) || errors.Is(err, errReplaced) {
+				c.log.Error("registration replaced, not registering again", "node", id.String(), "err", err)
+				r.lease = 0
 				return
 			}
 			c.log.Warn("registering again failed", "node", id.String(), "err", err)
@@ -352,18 +379,25 @@ func (c *Cluster) keep(ctx context.Context, id proc.NodeID, value []byte, lease 
 	}
 }
 
-// alive keeps lease alive until ctx is done or the lease is lost: clientv3
-// closes the channel when etcd ends the lease, or answers no keepalive by
-// its deadline, the TTL etcd granted after the last answer (for the first,
-// the client's dial timeout and a second, or 5s without one).
+// alive keeps lease alive until ctx ends, the client closes or the lease is lost.
+// clientv3 closes the channel when etcd ends the lease or misses its
+// deadline: the granted TTL after the last answer, the client's dial timeout
+// and a second for the first, or 5s without one.
 func (c *Cluster) alive(ctx context.Context, lease clientv3.LeaseID) error {
 	answers, err := c.lease.KeepAlive(ctx, lease)
 	if err != nil {
 		return err
 	}
-	for range answers {
+	for {
+		select {
+		case <-c.closed:
+			return nil // Close can race the start of the first keepalive loop.
+		case _, ok := <-answers:
+			if !ok {
+				return errors.New("the lease ended")
+			}
+		}
 	}
-	return errors.New("the lease ended")
 }
 
 // Watch reports every registered node as up, then follows the prefix: a new
@@ -371,11 +405,12 @@ func (c *Cluster) alive(ctx context.Context, lease clientv3.LeaseID) error {
 // lease) a member down. If the watch breaks (its history compacted, say: the
 // client resumes it through a reconnect), it lists the members again after
 // the retry interval, and again after each list that fails, and reports what
-// changed in between: a node gone, or of another incarnation, down; a node
-// whose record was put since, up. A record that cannot be read, or that
-// names another node than its key, is skipped, and a node whose record
-// becomes one is reported down. Once the etcd client is closed it lists
-// nothing again, and closes the channel when ctx is done.
+// changed in between: a node gone, deleted and recreated, or of another
+// incarnation, down; a node whose record was put since, up. A record that
+// cannot be read, or that names another node than its key, is skipped,
+// and a node whose record becomes one is reported down. Once the etcd
+// client is closed it lists nothing again, and closes the channel when
+// ctx is done.
 func (c *Cluster) Watch(ctx context.Context) (<-chan proc.MemberEvent, error) {
 	known, rev, err := c.list(ctx)
 	if err != nil {
@@ -402,7 +437,8 @@ func (c *Cluster) follow(ctx context.Context, known map[string]listed, rev int64
 		}
 	}
 	for {
-		for resp := range c.watcher.Watch(ctx, c.prefix, clientv3.WithPrefix(), clientv3.WithRev(rev+1)) {
+		for resp := range c.watcher.Watch(clientv3.WithRequireLeader(ctx), c.prefix,
+			clientv3.WithPrefix(), clientv3.WithRev(rev+1)) {
 			if err := resp.Err(); err != nil {
 				c.log.Warn("watch broken", "err", err)
 				break
@@ -423,7 +459,7 @@ func (c *Cluster) follow(ctx context.Context, known map[string]listed, rev int64
 						}
 						continue
 					}
-					known[name] = listed{r.member(), ev.Kv.ModRevision}
+					known[name] = listed{r.member(), ev.Kv.ModRevision, ev.Kv.CreateRevision}
 					if !emit(known[name].member, true) {
 						return
 					}
@@ -456,8 +492,9 @@ func (c *Cluster) follow(ctx context.Context, known map[string]listed, rev int64
 				continue
 			}
 			for _, name := range slices.Sorted(maps.Keys(known)) {
-				if l, ok := now[name]; !ok || l.member.Incarnation != known[name].member.Incarnation {
-					if !emit(known[name].member, false) {
+				old := known[name]
+				if l, ok := now[name]; !ok || l.created != old.created || l.member.Incarnation != old.member.Incarnation {
+					if !emit(old.member, false) {
 						return
 					}
 				}
