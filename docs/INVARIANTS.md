@@ -10,10 +10,10 @@ fails CI when an invariant has no guard, or a guard names none.
 IDs are stable: an invariant that goes keeps its number retired, and a new
 one takes the next.
 
-The breaks were made on 2026-12-05 and 6, each edit run with `go test -race`
-over the whole suite and undone. "Hung" is a test still running at the
-timeout. Where nothing failed, the test named was written or changed
-then, and fails with the edit.
+The first breaks were made on 2026-12-05 and 6, each edit run with
+`go test -race` over the whole suite and undone. "Hung" is a test still
+running at the timeout. Where nothing failed, the test named was written
+or changed then, and fails with the edit.
 
 - [I01](#i01-an-older-incarnation-never-replaces-a-newer-ones-record): An older incarnation never replaces a newer one's record
 - [I02](#i02-a-replaced-instance-does-not-take-its-name-back): A replaced instance does not take its name back
@@ -52,31 +52,35 @@ cannot be read, or that names another node, is replaced.
 ## I02 A replaced instance does not take its name back
 
 `Register` fails with `ErrSuperseded` while a newer incarnation of the
-node is registered. `keep`, registering again after the lease was lost,
-stops when it finds one, and lets its lease go, as the key is the newer
-incarnation's: the withdraw has nothing to revoke.
+node is registered. It may replace a registration of the same incarnation.
+After a lost lease, `keep` stops if it finds either a newer incarnation
+or the same one under another lease. It lets its lease go: the withdraw
+has nothing to revoke.
 
-- **Enforced by:** `claim`'s `ErrSuperseded`, on which `keep` returns
-  with the lease at 0
+- **Enforced by:** `claim` checks the incarnation and, on recovery, the
+  lease. On `ErrSuperseded` or `errReplaced`, `keep` returns with the
+  lease at 0
 - **Guards:** TestKeepStopsWhenANewerIncarnationIsRegistered,
   TestReplacedInstanceDoesNotTakeTheNameBack
 - **Broken on purpose:** `keep` went on registering after
   `ErrSuperseded`: both. It held its lease then, which the withdraw
   revoked: TestKeepStopsWhenANewerIncarnationIsRegistered. That test
   waited 50ms for a second registration, which under the whole suite's
-  load came in some runs only, and was given 250ms.
+  load came in some runs only, and was given 250ms. Recovery replaced a
+  registration of the same incarnation under another lease:
+  TestReplacedInstanceDoesNotTakeTheNameBack.
 
 ## I03 A lost lease is registered again
 
 When the lease is lost (I04), `keep` registers the node again under a new
 lease after the retry interval, and again after each try that fails, until
-one works, the withdraw comes, a newer incarnation is registered (I02), or
-the client is closed (I15), and keeps the new lease, which the withdraw
-then revokes.
+one works, the withdraw comes, another registration takes its place (I02),
+or the client is closed (I15). A put may have succeeded though its reply
+was lost. Before trying another, `keep` finishes revoking that grant.
 
-- **Enforced by:** `keep`'s inner loop
+- **Enforced by:** `keep`'s inner loop and `publish`'s revoke of `pending`
 - **Guards:** TestLostLeaseRegistersAgain,
-  TestKeepRegistersAgainThroughFailures,
+  TestKeepRegistersAgainThroughFailures, TestKeepAfterLostReply,
   TestWithRetryPausesBeforeRegisteringAgain
 - **Broken on purpose:** `keep` returned once the lease was lost:
   TestLostLeaseRegistersAgain, TestKeepRegistersAgainThroughFailures,
@@ -86,7 +90,8 @@ then revokes.
   other. `WithRetry` set nothing: TestWithRetryPausesBeforeRegisteringAgain.
   It did not store the lease it registered again under:
   TestLostLeaseRegistersAgain. go-mutesting found the last two with every
-  test passing; the tests that fail were written or changed then.
+  test passing; the tests that fail were written or changed then. It
+  granted again without settling an unanswered put: TestKeepAfterLostReply.
 
 ## I04 A lease whose keepalives go unanswered is lost
 
@@ -111,19 +116,19 @@ is a lost lease at once.
 ## I05 A withdraw deletes the key, and waits no longer than its ctx
 
 The withdraw `Register` returns stops `keep`, waits for it until its ctx
-is done, then revokes the lease `keep` holds, which deletes the key at
-once; a lease etcd ended already, which took the key with it, counts as
-revoked. Between leases (I03) it revokes the one lost, which etcd may hold
-yet with the key, when the client gave up on it first. Superseded (I02)
-or withdrawn already, it holds none, revokes nothing and returns nil. A
-withdraw whose revoke failed still holds the lease, and may be called
-again.
+is done, then revokes each lease that may hold the key. Between leases
+(I03) that is the lost lease, which etcd may still hold when the client
+gave up first, and any grant whose put and cleanup went unanswered. A
+lease etcd ended already counts as revoked. A failed withdraw may be
+tried again; after success even a cancelled ctx gives nil.
 
-- **Enforced by:** the func `Register` returns (`stop`, the wait on
-  `done`, `lease`, stored as 0 only once revoked)
+- **Enforced by:** `claim` records an uncertain lease in `pending`.
+  The func `Register` returns waits on `done`, revokes `pending` and
+  `lease` and only then sets `withdrawn`.
 - **Guards:** TestRegisterAndResolve,
   TestWithdrawDoesNotWaitOutKeepsCleanup, TestWithdrawWhileRegisteringAgain,
-  TestKeepStopsWhenANewerIncarnationIsRegistered, TestWithdrawRevokesOnce
+  TestKeepStopsWhenANewerIncarnationIsRegistered, TestWithdrawRevokesOnce,
+  TestWithdrawAfterLostReply
 - **Broken on purpose:** it revoked nothing: TestRegisterAndResolve,
   TestWithdrawRevokesOnce, TestWithdrawWhileRegisteringAgain and 6 others.
   It waited for `keep` past its ctx: TestWithdrawDoesNotWaitOutKeepsCleanup.
@@ -136,7 +141,8 @@ again.
   registering again: TestWithdrawWhileRegisteringAgain. It
   did not stop `keep`: TestRegisterAndResolve,
   TestWithdrawWhileRegisteringAgain, TestWithdrawRevokesOnce and 11 others
-  hung.
+  hung. It forgot a possibly committed put: TestWithdrawAfterLostReply.
+  It waited on a cancelled ctx after success: TestWithdrawRevokesOnce.
 
 ## I06 Watch reports every node up, then each change
 
@@ -165,15 +171,17 @@ up reports nothing.
 
 ## I07 A broken watch lists again and reports what changed
 
-When the watch breaks, `follow` lists the nodes again after the retry
-interval, and again after each list that fails. It judges the list against
-what it reported so far, the watch's puts and deletes included: it reports
-down each node known that is gone or of another incarnation, then up each
-listed whose record was put since, as the watch would have, and watches
-from that list's revision.
+The watch requires a leader so it breaks when its endpoint loses sight
+of the leader. When it breaks, `follow` lists again after the retry
+interval, and again after each list that fails. It reports down each known
+node gone, of another incarnation or whose key was deleted and recreated,
+then up each listed whose record was put since. An in-place overwrite by
+the same incarnation is only an up. The watch resumes from the list's
+revision.
 
-- **Enforced by:** `follow`'s second loop, and `known`, which the watch's
-  events keep, with each record's revision (`listed`)
+- **Enforced by:** `follow`'s `WithRequireLeader` and `known`, which the
+  watch's events keep, with each key's creation and modification revisions
+  (`listed`)
 - **Guards:** TestWatchRecoversFromABrokenWatch,
   TestWatchListsAgainFromWhatItFollowed
 - **Broken on purpose:** no node that left was reported:
@@ -191,6 +199,8 @@ from that list's revision.
   TestWatchListsAgainFromWhatItFollowed and 2 others. go-mutesting found
   that, and `follow` listing again instead of watching, with every test
   passing; TestWatchListsAgainFromWhatItFollowed was written then.
+  The watch did not require a leader, or the list missed a deletion
+  followed by a put of the same incarnation: TestWatchRecoversFromABrokenWatch.
 
 ## I08 A watch ends with its ctx, read or not
 
@@ -236,17 +246,19 @@ them fire `Down{noconnection}`. This is the reason for the module (see
 ## I11 etcd's errors reach the caller
 
 An error from etcd is returned, wrapped so that `errors.Is` finds it, by
-`Resolve`, `Watch`, `Register` and the withdraw. A registration that fails
-after its lease was granted revokes the lease.
+`Resolve`, `Watch`, `Register` and the withdraw. If its initial put fails,
+`Register` tries to revoke the lease. That cleanup
+waits no longer than the caller's ctx or the TTL, whichever ends first.
 
 - **Enforced by:** each `%w`; `publish`, through `revoke`
-- **Guards:** TestEtcdErrorsSurface
+- **Guards:** TestEtcdErrorsSurface, TestRegisterCleanupRespectsCancellation
 - **Broken on purpose:** `Resolve` wrapped etcd's error with `%v`:
   TestEtcdErrorsSurface. `publish` left a failed registration's lease to
   expire: TestEtcdErrorsSurface and 1 other;
   TestWithdrawDoesNotWaitOutKeepsCleanup hung. The withdraw dropped
   `Revoke`'s error, as go-mutesting found with every test passing:
-  TestEtcdErrorsSurface, which then failed a revoke.
+  TestEtcdErrorsSurface, which then failed a revoke. Initial cleanup
+  ignored cancellation: TestRegisterCleanupRespectsCancellation.
 
 ## I12 A lease whose keepalives are answered is kept
 
@@ -296,12 +308,15 @@ and returns, leaving its lease to the withdraw, which then fails; and the
 watch lists nothing again, and closes its channel when its ctx is done,
 as proc's `Membership` asks.
 
-- **Enforced by:** `closed`, the client's `Ctx().Done()`, in the selects
-  of `keep` and `follow` on the retry interval
-- **Guards:** TestClosedClientStopsTheRetries
+- **Enforced by:** `closed`, the client's `Ctx().Done()`, in `alive` even
+  if the keepalive channel stays open, and in the selects of `keep` and
+  `follow` on the retry interval
+- **Guards:** TestClosedClientStopsTheRetries,
+  TestClosedClientStopsKeepWithOpenChannel
 - **Broken on purpose:** `keep` went on registering after the client was
   closed; the watch went on listing; and it closed its channel before its
-  ctx was done: TestClosedClientStopsTheRetries, each.
+  ctx was done: TestClosedClientStopsTheRetries, each. It waited only on
+  the keepalive channel: TestClosedClientStopsKeepWithOpenChannel.
 
 ## What this map leaves open
 

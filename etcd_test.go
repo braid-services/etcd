@@ -376,12 +376,21 @@ func (l logged) Handle(_ context.Context, r slog.Record) error {
 func (l logged) WithAttrs([]slog.Attr) slog.Handler { return l }
 func (l logged) WithGroup(string) slog.Handler      { return l }
 
-// An instance that was replaced cannot register its name again, neither
-// anew nor when it comes back to etcd after losing its lease: peers go on
-// resolving the name to the instance that replaced it.
+// Recovery never replaces another registration of the same or a newer
+// incarnation. An explicit registration may replace its own incarnation.
 // Guards I01, I02.
 func TestReplacedInstanceDoesNotTakeTheNameBack(t *testing.T) {
 	t.Parallel()
+	for _, inc := range []uint64{1, 2} {
+		t.Run(proc.NodeID{Name: "b", Incarnation: inc}.String(), func(t *testing.T) {
+			t.Parallel()
+			testReplaced(t, inc)
+		})
+	}
+}
+
+func testReplaced(t *testing.T, inc uint64) {
+	t.Helper()
 	cli := procetcd.StartEtcd(t)
 	logs := make(logged, 16)
 	c := procetcd.New(cli, "/r", procetcd.WithRetry(10*time.Millisecond), procetcd.WithTTL(3*time.Second), procetcd.WithLogger(slog.New(logs)))
@@ -392,12 +401,12 @@ func TestReplacedInstanceDoesNotTakeTheNameBack(t *testing.T) {
 	defer func() { _ = old(t.Context()) }()
 	resp, _ := cli.Get(t.Context(), "/r/nodes/b")
 	lease := clientv3.LeaseID(resp.Kvs[0].Lease)
-	current, err := c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 2}, "b:2", nil)
+	current, err := c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: inc}, "b:2", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = current(t.Context()) }()
-	if _, err := c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil); !errors.Is(err, procetcd.ErrSuperseded) {
+	if _, err := c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: inc - 1}, "b:1", nil); !errors.Is(err, procetcd.ErrSuperseded) {
 		t.Fatalf("got %v", err)
 	}
 	// The old instance's lease is lost, as when etcd was out of its reach.
@@ -406,7 +415,7 @@ func TestReplacedInstanceDoesNotTakeTheNameBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.After(10 * time.Second)
-	for msg := ""; msg != "replaced by a newer incarnation, not registering again"; {
+	for msg := ""; msg != "registration replaced, not registering again"; {
 		select {
 		case msg = <-logs:
 		case <-deadline:

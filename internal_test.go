@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/metadata"
 
 	"braid.services/proc"
 )
@@ -29,11 +31,12 @@ var errInjected = errors.New("injected")
 
 type faultKV struct {
 	clientv3.KV
-	failGets atomic.Int32 // fail this many Gets
-	failTxn  atomic.Int32 // fail this many Txn commits, before between runs
-	mu       sync.Mutex
-	txnErr   error  // fails every Txn while set; guarded by mu
-	between  func() // runs before the next Txn commits; guarded by mu
+	failGets  atomic.Int32 // fail this many Gets
+	failTxn   atomic.Int32 // fail this many Txn commits, before between runs
+	loseReply atomic.Bool  // fail after the next successful commit
+	mu        sync.Mutex
+	txnErr    error  // fails every Txn while set; guarded by mu
+	between   func() // runs before the next Txn commits; guarded by mu
 }
 
 func (f *faultKV) failTxns(err error) {
@@ -82,14 +85,19 @@ func (t *faultTxn) Commit() (*clientv3.TxnResponse, error) {
 	if f != nil {
 		f()
 	}
-	return t.Txn.Commit()
+	resp, err := t.Txn.Commit()
+	if err == nil && resp.Succeeded && t.kv.loseReply.Swap(false) {
+		return nil, errInjected
+	}
+	return resp, err
 }
 
 type faultLease struct {
 	clientv3.Lease
 	grants     atomic.Int32
-	failGrants atomic.Int32 // fail this many Grants
-	failKeeps  atomic.Int32 // fail this many KeepAlives
+	failGrants atomic.Int32                          // fail this many Grants
+	failKeeps  atomic.Int32                          // fail this many KeepAlives
+	answers    chan *clientv3.LeaseKeepAliveResponse // if set, stays open across Close
 	// keepFailed, if set, runs as a KeepAlive fails: a test arms through it
 	// what keep meets next, before keep can reach it. Set it while no keep
 	// of the Cluster runs.
@@ -118,6 +126,9 @@ func (f *faultLease) KeepAlive(ctx context.Context, id clientv3.LeaseID) (<-chan
 		}
 		return nil, errInjected
 	}
+	if f.answers != nil {
+		return f.answers, nil
+	}
 	return f.Lease.KeepAlive(ctx, id)
 }
 
@@ -138,8 +149,9 @@ func (f *faultLease) Revoke(ctx context.Context, id clientv3.LeaseID) (*clientv3
 // Watch, then the real watcher.
 type scriptedWatcher struct {
 	clientv3.Watcher
-	mu    sync.Mutex
-	first chan clientv3.WatchResponse
+	mu             sync.Mutex
+	first          chan clientv3.WatchResponse
+	requiresLeader bool
 }
 
 func (s *scriptedWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
@@ -147,6 +159,8 @@ func (s *scriptedWatcher) Watch(ctx context.Context, key string, opts ...clientv
 	defer s.mu.Unlock()
 	if s.first != nil {
 		ch := s.first
+		md, _ := metadata.FromOutgoingContext(ctx)
+		s.requiresLeader = slices.Contains(md.Get(rpctypes.MetadataRequireLeaderKey), rpctypes.MetadataHasLeader)
 		s.first = nil
 		return ch
 	}
@@ -165,6 +179,7 @@ func setup(t *testing.T) env {
 	cli := startEtcd(t)
 	e := env{cli: cli, kv: &faultKV{KV: cli}, lease: &faultLease{Lease: cli}, watcher: &scriptedWatcher{Watcher: cli}}
 	e.c = newCluster(e.kv, e.lease, e.watcher, "/x", WithRetry(5*time.Millisecond), WithLogger(slog.New(slog.DiscardHandler)))
+	e.c.closed = cli.Ctx().Done()
 	return e
 }
 
@@ -202,6 +217,36 @@ func TestEtcdErrorsSurface(t *testing.T) {
 	e.kv.failGets.Store(1)
 	if _, err := e.c.Register(t.Context(), proc.NodeID{Name: "a"}, "a:1", nil); !errors.Is(err, errInjected) {
 		t.Fatalf("Register (get): %v", err)
+	}
+}
+
+// Guards I11.
+func TestRegisterCleanupRespectsCancellation(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	e.kv.failTxn.Store(1)
+	e.lease.hanging = make(chan struct{})
+	e.lease.hang.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := e.c.Register(ctx, proc.NodeID{Name: "a"}, "a:1", nil)
+		result <- err
+	}()
+	select {
+	case <-e.lease.hanging:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanup never started")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, errInjected) {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Register waited for cleanup after cancellation")
 	}
 }
 
@@ -329,6 +374,23 @@ func TestKeepStopsWhenANewerIncarnationIsRegistered(t *testing.T) {
 	}
 }
 
+// Close can race the start of clientv3's first keepalive loop.
+// Guards I15.
+func TestClosedClientStopsKeepWithOpenChannel(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	e.lease.answers = make(chan *clientv3.LeaseKeepAliveResponse)
+	defer close(e.lease.answers)
+	done := make(chan struct{})
+	go e.c.keep(t.Context(), &registration{lease: 1}, done)
+	_ = e.cli.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("keep waited for the response channel after Close")
+	}
+}
+
 // A withdraw while keep registers again revokes the lease that was lost:
 // etcd may hold it yet, and the key under it, when the client gave up on
 // it first.
@@ -359,23 +421,114 @@ func TestWithdrawWhileRegisteringAgain(t *testing.T) {
 	}
 }
 
+// Lose the reply to a recovery put, leaving either lease holding the key.
+func lostReply(t *testing.T, e env, committed bool) func(context.Context) error {
+	t.Helper()
+	e.lease.failKeeps.Store(1)
+	e.lease.keepFailed = func() {
+		if committed {
+			e.kv.loseReply.Store(true)
+		} else {
+			e.kv.failTxn.Store(1)
+		}
+		e.lease.failRevokes.Store(1 << 20)
+	}
+	withdraw, err := e.c.Register(t.Context(), proc.NodeID{Name: "b", Incarnation: 1}, "b:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for e.lease.revoked.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("never retried cleanup of the uncertain lease")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := e.lease.grants.Load(); n != 2 {
+		t.Fatalf("granted %d leases before cleanup", n)
+	}
+	return withdraw
+}
+
+// Guards I05.
+func TestWithdrawAfterLostReply(t *testing.T) {
+	t.Parallel()
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+			t.Parallel()
+			e := setup(t)
+			withdraw := lostReply(t, e, committed)
+			if err := withdraw(t.Context()); !errors.Is(err, errInjected) {
+				t.Fatalf("withdraw: %v", err)
+			}
+			e.lease.failRevokes.Store(0)
+			if err := withdraw(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if addr, err := e.c.Resolve(t.Context(), "b"); !errors.Is(err, ErrNotRegistered) {
+				t.Fatalf("withdrawn, and still registered: %q, %v", addr, err)
+			}
+		})
+	}
+}
+
+// Guards I03.
+func TestKeepAfterLostReply(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	withdraw := lostReply(t, e, true)
+	before, err := e.cli.Get(t.Context(), "/x/nodes/b")
+	if err != nil || len(before.Kvs) != 1 {
+		t.Fatal(before, err)
+	}
+	// After cleanup, an older incarnation races the next put.
+	e.kv.beforeNextTxn(func() {
+		if _, err := e.cli.Put(t.Context(), "/x/nodes/b", `{"name":"b","incarnation":0}`); err != nil {
+			t.Error(err)
+		}
+	})
+	e.lease.failRevokes.Store(0)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := e.cli.Get(t.Context(), "/x/nodes/b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Kvs) == 1 && resp.Kvs[0].Lease != 0 && resp.Kvs[0].Lease != before.Kvs[0].Lease {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never registered after cleanup")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	revoked := e.lease.revoked.Load()
+	if err := withdraw(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.lease.revoked.Load() - revoked; n != 1 {
+		t.Fatalf("withdraw revoked %d leases after cleanup", n)
+	}
+}
+
 // Guards I03, I04.
 func TestKeepRegistersAgainThroughFailures(t *testing.T) {
 	t.Parallel()
 	e := setup(t)
-	// KeepAlive fails at once, and so does the first registration after it.
+	// KeepAlive fails at once, then a grant fails, then a put.
 	e.lease.failKeeps.Store(1)
-	e.lease.keepFailed = func() { e.lease.failGrants.Store(1) }
+	e.lease.keepFailed = func() {
+		e.lease.failGrants.Store(1)
+		e.kv.failTxn.Store(1)
+	}
 	withdraw, err := e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, _ := e.cli.Get(t.Context(), "/x/nodes/a")
-	first := resp.Kvs[0].Lease
 	deadline := time.Now().Add(3 * time.Second) // well before the TTL, 10s
 	for {
 		resp, _ := e.cli.Get(t.Context(), "/x/nodes/a")
-		if len(resp.Kvs) == 1 && resp.Kvs[0].Lease != first {
+		if len(resp.Kvs) == 1 && resp.Kvs[0].Version == 2 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -385,6 +538,9 @@ func TestKeepRegistersAgainThroughFailures(t *testing.T) {
 	}
 	if err := withdraw(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if n := e.lease.revoked.Load(); n != 2 {
+		t.Fatalf("revoked %d leases, want the failed put's and the last", n)
 	}
 	// Withdrawn while waiting to register again: it stops waiting.
 	e.lease.failKeeps.Store(1)
@@ -613,6 +769,13 @@ func TestWithdrawRevokesOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 32 {
+		if err := withdraw(ctx); err != nil {
+			t.Fatalf("withdraw after success: %v", err)
+		}
+	}
 	if n := e.lease.revoked.Load(); n != 2 {
 		t.Fatalf("revoked %d times, want 2: the failed one and the next", n)
 	}
@@ -659,7 +822,7 @@ func TestWatchRecoversFromABrokenWatch(t *testing.T) {
 		next(t, events)
 	}
 	// While the watch sees nothing: b leaves, a restarts, c joins, e
-	// registers again in another zone, and f as it was.
+	// leaves and returns in another zone, and f overwrites its record.
 	_ = wb(t.Context())
 	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 2}, "a:2", nil)
 	_, _ = e.c.Register(t.Context(), proc.NodeID{Name: "c", Incarnation: 1}, "c:1", nil)
@@ -669,9 +832,13 @@ func TestWatchRecoversFromABrokenWatch(t *testing.T) {
 	// The watch breaks; the first attempt to list again fails too.
 	e.kv.failGets.Store(1)
 	first <- clientv3.WatchResponse{CompactRevision: 1}
+	if !e.watcher.requiresLeader {
+		t.Error("watch can stall on a member isolated from the leader")
+	}
 	want := []proc.MemberEvent{
 		{Member: proc.Member{Name: "a", Incarnation: 1}},
 		{Member: proc.Member{Name: "b", Incarnation: 1}},
+		{Member: proc.Member{Name: "e", Incarnation: 1, Metadata: map[string]string{"zone": "a"}}},
 		{Member: proc.Member{Name: "a", Incarnation: 2}, Up: true},
 		{Member: proc.Member{Name: "c", Incarnation: 1}, Up: true},
 		{Member: proc.Member{Name: "e", Incarnation: 1, Metadata: map[string]string{"zone": "b"}}, Up: true},

@@ -149,12 +149,13 @@ func echo(p *proc.Process[*wrapperspb.StringValue]) error {
 ```
 
 `Register` keeps a node's lease alive whether the node runs or not, until
-its withdraw, until the etcd client is closed, or until a newer
-incarnation of the node is registered. So a node stopped is withdrawn,
-after its `Stop`, which has closed its links and sent its processes'
-Downs; a node withdrawn first is reported down while it runs, and its
-peers' monitors across their links to it fire `Down{noconnection}`. A
-node whose process dies loses its links as its connections close, and
+its withdraw or the etcd client is closed. After losing a lease, it stops
+retrying if it finds another registration of the same or a newer
+incarnation. Withdraw a stopped node after its `Stop`, which has closed
+its links and sent its processes' Downs. A node withdrawn first is
+reported down while it runs, and its peers' monitors across their links
+to it fire `Down{noconnection}`. A node whose process dies loses its
+links as its connections close, and
 monitors across them fire `Down{noconnection}`; it stays registered until
 its lease's TTL runs out (`WithTTL`, 10s by default). So does one whose
 connections stay up or half-open, behind a partition or on a hung host,
