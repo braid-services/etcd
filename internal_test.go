@@ -178,8 +178,8 @@ type env struct {
 func setup(t *testing.T) env {
 	cli := startEtcd(t)
 	e := env{cli: cli, kv: &faultKV{KV: cli}, lease: &faultLease{Lease: cli}, watcher: &scriptedWatcher{Watcher: cli}}
-	e.c = newCluster(e.kv, e.lease, e.watcher, "/x", WithRetry(5*time.Millisecond), WithLogger(slog.New(slog.DiscardHandler)))
-	e.c.closed = cli.Ctx().Done()
+	e.c = New(cli, "/x", WithRetry(5*time.Millisecond), WithLogger(slog.New(slog.DiscardHandler)))
+	e.c.kv, e.c.lease, e.c.watcher = e.kv, e.lease, e.watcher
 	return e
 }
 
@@ -713,7 +713,8 @@ func TestUnansweredKeepalivesRegisterAgain(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = through.Close() })
 	lease := &faultLease{Lease: through}
-	c := newCluster(through, lease, through, "/u", WithTTL(2*time.Second), WithRetry(50*time.Millisecond), WithLogger(slog.New(slog.DiscardHandler)))
+	c := New(through, "/u", WithTTL(2*time.Second), WithRetry(50*time.Millisecond), WithLogger(slog.New(slog.DiscardHandler)))
+	c.lease = lease
 	withdraw, err := c.Register(t.Context(), proc.NodeID{Name: "a", Incarnation: 1}, "a:1", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -797,8 +798,9 @@ func TestWithdrawRevokesOnce(t *testing.T) {
 // Guards I13.
 func TestOptionsBelowOneKeepTheDefaults(t *testing.T) {
 	t.Parallel()
+	cli := clientv3.NewCtxClient(t.Context())
 	for _, d := range []time.Duration{0, -time.Second} {
-		if c := newCluster(nil, nil, nil, "/", WithTTL(d), WithRetry(d)); c.ttl != 10 || c.retry != time.Second {
+		if c := New(cli, "/", WithTTL(d), WithRetry(d)); c.ttl != 10 || c.retry != time.Second {
 			t.Errorf("WithTTL(%v), WithRetry(%v): TTL %ds, retry %v", d, d, c.ttl, c.retry)
 		}
 	}

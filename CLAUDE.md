@@ -16,7 +16,7 @@ The package is `etcd.go`: `Cluster`, `New` and its options, `Register`
 against an etcd the test process runs (`startEtcd`, over etcd's `embed`),
 and proc nodes over real TCP (`node`); `internal_test.go` reaches what a
 healthy etcd never does, through fakes wrapped around a real client
-(`faultKV`, `faultLease`, `scriptedWatcher`) handed to `newCluster`;
+(`faultKV`, `faultLease`, `scriptedWatcher`) installed by `setup`;
 `helpers_test.go` holds what both share, `startEtcd` and `next`, exported
 for `etcd_test.go` as `StartEtcd` and `Next`; `readme_test.go` is the
 README's program, `main` named `Example`, which `TestReadme`
@@ -160,9 +160,9 @@ fails without it. The rules most easily broken:
   stands between a client and its etcd, and `cut` closes its connections
   and refuses new ones until `restore`: the keepalives go unanswered, as
   when etcd is out of a node's reach.
-- **Fakes reach the errors.** `newCluster` takes the client's `KV`, `Lease`
-  and `Watcher` separately, so `internal_test.go` wraps a real client and
-  fails, delays or scripts what it chooses.
+- **Fakes reach the errors.** `internal_test.go` calls `New`, then wraps
+  the client's `KV`, `Lease` or `Watcher` to fail, delay or script what
+  it chooses.
 - **Flakes are measured, not guessed.** The nightly job runs the suite 25
   times on 1, 2, 4 and 8 CPUs under `-race`. Run that locally for a change
   to what a test waits for, or how long.

@@ -156,7 +156,8 @@ response are reported; a node whose record becomes one is reported down,
 as a list would find it gone, and the delete of a key of no node reported
 up reports nothing.
 
-- **Enforced by:** `Watch`, `list`, `follow` (`known`), `decode`
+- **Enforced by:** `Watch`, `list`, `follow` (`known`), `apply`,
+  `readMember` and `decode`
 - **Guards:** TestWatch
 - **Broken on purpose:** the nodes listed were not reported: TestWatch and
   3 others. A put of the registration a node was reported up with was
@@ -179,9 +180,8 @@ then up each listed whose record was put since. An in-place overwrite by
 the same incarnation is only an up. The watch resumes from the list's
 revision.
 
-- **Enforced by:** `follow`'s `WithRequireLeader` and `known`, which the
-  watch's events keep, with each key's creation and modification revisions
-  (`listed`)
+- **Enforced by:** `follow`'s `WithRequireLeader` and `known`, which `apply`
+  updates with each key's creation and modification revisions (`listed`)
 - **Guards:** TestWatchRecoversFromABrokenWatch,
   TestWatchListsAgainFromWhatItFollowed
 - **Broken on purpose:** no node that left was reported:
