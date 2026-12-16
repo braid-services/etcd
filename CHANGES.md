@@ -4,6 +4,30 @@ Each release says what broke and how to move, what was added, and what was
 fixed. A change to the records under `<prefix>/nodes/` says whether nodes
 of the last release and the new one can share a prefix.
 
+## v0.6.0 (2026-12-16)
+
+The records under `<prefix>/nodes/` are unchanged. Nodes on v0.5.0 and
+v0.6.0 can share a prefix.
+
+Requires [proc v0.6.0](https://github.com/braid-services/proc/releases/tag/v0.6.0).
+Its wire is compatible with v0.5.0, but `proc.Info` now contains a slice.
+Compare individual fields and use `proc.PID` rather than `proc.Info` as a map key.
+
+```sh
+go get braid.services/etcd@v0.6.0
+```
+
+### Fixed
+
+- A lost registration reply no longer leaves a lease behind on withdrawal.
+  Recovery does not take a name back from a replacement with the same
+  incarnation.
+- Watches require an etcd leader. After a gap, a key deleted and created
+  again is recognized as a replacement even if its value is unchanged.
+- Registration respects cancellation. A successful withdrawal is final,
+  and closing the client stops retries even if the keepalive channel stays
+  open.
+
 ## v0.5.0 (2026-12-12)
 
 For braid.services/proc v0.5.0, whose wire is new: a cluster moves to it all
