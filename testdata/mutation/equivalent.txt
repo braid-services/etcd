@@ -1,19 +1,21 @@
 # Mutants of the root package that scripts/mutate.sh reports as living and
-# that are equivalent: nothing observable changes. One a line, "key  why it is
-# equivalent", the key as the script prints it: the first 16 hex digits of
+# that are equivalent: nothing observable changes. One a line, "key  why it
+# is equivalent", the key as the script prints it: the first 16 hex digits of
 # the SHA-1 of the file's name, the lines the mutant changes with two lines
-# around them, and the lines that replace them, with no line numbers. A
-# mutant whose hash an earlier one in the same file has, in line order, gets
-# "-n" appended, n counting from 2. An edit to those lines makes a new key,
-# and the survivor is judged again. The script never removes a defer or go
-# statement, a :=, a send or a return, or a statement directly in a select
-# case, so none of those has a key here. gremlins' equivalent mutants are
-# marked on their line instead: //nomutant:<type> <reason>.
+# around them, and the lines that replace them, before the script repairs
+# any, with no line numbers. A mutant whose hash an earlier one in the same
+# file has, in line order, gets "-n" appended, n counting from 2. An edit to
+# those lines makes a new key, and the survivor is judged again. The script
+# never removes a defer or go statement, a :=, a send or a return, or a
+# statement directly in a select case, so none of those has a key here.
+# gremlins' equivalent mutants are marked on their line instead:
+# //nomutant:<type> <reason>.
 
 # A log record dropped: logs are not part of what the package promises.
 98a39c3e3c1e339a  etcd.go follow, watch broken: drops a log record only
 7ab7c06882ba6a76  etcd.go follow, listing members failed: drops a log record only
 94dc06a2f2f827ab  etcd.go keep, registering again failed: drops a log record only
+480c891d45c6a000  etcd.go readMember, a bad record: drops a log record only
 
 # The return after a send emit gave up on, as the watch's ctx is done: follow
 # still ends (I08), as the watch's channel closes with that ctx and follow
@@ -23,3 +25,8 @@
 68c33075d370301f  etcd.go follow, the list's downs: follow ends all the same
 77d928ca28957565  etcd.go follow, the list's ups: follow ends all the same
 15578a1610cebd88  etcd.go follow, a watch event: follow ends all the same
+
+# The rest of the condition says it already: a member that is missing from a
+# map reads as the zero listed, and no key has revision 0.
+3946e48466fb5905  etcd.go follow, gone: !ok -> false: a missing member's created, 0, differs from any key's
+11d7688579165223  etcd.go follow, up: !ok -> false: an unknown member's rev, 0, differs from any record's
