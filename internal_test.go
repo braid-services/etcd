@@ -536,6 +536,10 @@ func TestKeepRegistersAgainThroughFailures(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	time.Sleep(40 * e.c.retry)
+	if n := e.lease.grants.Load(); n != 4 {
+		t.Fatalf("granted %d leases, want the first, the two tries that failed and the last", n)
+	}
 	if err := withdraw(t.Context()); err != nil {
 		t.Fatal(err)
 	}

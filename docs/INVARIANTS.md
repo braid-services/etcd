@@ -92,6 +92,9 @@ was lost. Before trying another, `keep` finishes revoking that grant.
   TestLostLeaseRegistersAgain. go-mutesting found the last two with every
   test passing; the tests that fail were written or changed then. It
   granted again without settling an unanswered put: TestKeepAfterLostReply.
+  It registered again and again once that worked: TestLostLeaseRegistersAgain,
+  though not under load; TestKeepRegistersAgainThroughFailures, which
+  now counts the leases granted.
 
 ## I04 A lease whose keepalives go unanswered is lost
 
