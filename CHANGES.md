@@ -4,6 +4,19 @@ Each release says what broke and how to move, what was added, and what was
 fixed. A change to the records under `<prefix>/nodes/` says whether nodes
 of the last release and the new one can share a prefix.
 
+## v0.7.0 (2026-12-21)
+
+The API and the records under `<prefix>/nodes/` are unchanged. Nodes on
+v0.6.0 and v0.7.0 can share an etcd prefix.
+
+Requires Go 1.27.5 and [proc v0.7.0](https://github.com/braid-services/proc/releases/tag/v0.7.0).
+`Receive` now reports an exit before queued mail. To finish queued work,
+ask the process to stop with a message rather than calling `Exit`.
+
+```sh
+go get braid.services/etcd@v0.7.0
+```
+
 ## v0.6.0 (2026-12-16)
 
 The records under `<prefix>/nodes/` are unchanged. Nodes on v0.5.0 and

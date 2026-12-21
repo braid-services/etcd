@@ -15,7 +15,7 @@ every node that watches the cluster drops its links to it.
 go get braid.services/etcd
 ```
 
-Go 1.27.1 or later, as for proc, and etcd v3.
+Go 1.27.5 or later, and etcd v3.
 
 **Pre-1.0.** Until 1.0 a minor release may change the API and the
 records; [CHANGES.md](CHANGES.md) says what changed and how to move, from
