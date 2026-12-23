@@ -475,7 +475,7 @@ func TestNodesFindAndLoseEachOther(t *testing.T) {
 	a, b := node(t, c, "a"), node(t, c, "b")
 
 	// b's process is found through etcd; a monitors it.
-	target, _ := b.Spawn[*wrapperspb.Int64Value](func(p *proc.Process[*wrapperspb.Int64Value]) error {
+	target, _ := b.Spawn(func(p *proc.Process[*wrapperspb.Int64Value]) error {
 		for {
 			m, err := p.Receive()
 			if err != nil {
@@ -488,7 +488,7 @@ func TestNodesFindAndLoseEachOther(t *testing.T) {
 	}, proc.WithName("echo"))
 	downs := make(chan proc.Down, 1)
 	ready := make(chan struct{})
-	_, _ = a.Spawn[proto.Message](func(p *proc.Process[proto.Message]) error {
+	_, _ = a.Spawn(func(p *proc.Process[proto.Message]) error {
 		p.Monitor(target)
 		close(ready)
 		for {

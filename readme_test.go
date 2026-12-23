@@ -49,7 +49,7 @@ func run(ctx context.Context, cli *clientv3.Client, out io.Writer) error {
 	}
 	defer stopB()
 
-	if _, err := b.Spawn[*wrapperspb.StringValue](echo, proc.WithName("echo")); err != nil {
+	if _, err := b.Spawn(echo, proc.WithName("echo")); err != nil {
 		return err
 	}
 	reply, err := proc.Named[*wrapperspb.StringValue]("b", "echo").Call[*wrapperspb.StringValue](ctx, a, wrapperspb.String("hello"))
